@@ -471,11 +471,11 @@
         "treefmt-nix": "treefmt-nix"
       },
       "locked": {
-        "lastModified": 1795881990,
-        "narHash": "sha256-zzZ/klwYfST3wbiVNahfSPTRmLlC2sBCR0XGbayQS+E=",
+        "lastModified": 1795894162,
+        "narHash": "sha256-wooKwc9h4xE8vKk4XgbInNa/VqpdlWspZGDSTezyj5Q=",
         "owner": "numtide",
         "repo": "llm-agents.nix",
-        "rev": "e9d37d941b1a4a1cd2e3c79b40c84006a2a1e0a4",
+        "rev": "13501487204296aae3b259cf16f1756dfeafe8cb",
         "type": "github"
       },
       "original": {
@@ -496,11 +496,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795879997,
-        "narHash": "sha256-2ccTGmSpptKioI57AgIFWRMzvA117NLG7ZOi3W3+TgA=",
+        "lastModified": 1795895785,
+        "narHash": "sha256-ToEXf7LQrMvE0B9m3xoWlC5wKnRWa+gYZn1Ivh+etqI=",
         "owner": "lorenzolfm",
         "repo": "lune",
-        "rev": "01efa784441a4ed64760a736308b18278baf6975",
+        "rev": "f9cad5aa345f497fa8d75a753a98fcba88a6ec1f",
         "type": "github"
       },
       "original": {
