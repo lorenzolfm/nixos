@@ -5,6 +5,15 @@ pub const CACHEDIR_TAG_SIGNATURE_BYTES: &[u8] = b"Signature: 8a477f597d28d172789
 
 pub const SKIP_WALK_DIRS: &[&str] = &["node_modules", "__pycache__", "Pods", "DerivedData"];
 pub const TARGET_SKIP_MTIME_CHILDREN: &[&str] = &["deps", "examples"];
+/// Lock files Cargo `flock`s inside each build directory (`target/<profile>/`,
+/// `target/<triple>/<profile>/`) while it builds.
+pub const CARGO_LOCK_FILE_NAMES: &[&str] =
+    &[".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+/// Directory levels under `target/` probed for `CARGO_LOCK_FILE_NAMES` (0 = `target/` itself).
+pub const CARGO_LOCK_DEPTH_MAX: usize = 2;
+/// Name a stale `target/` is renamed to, beside it, before deletion. Nothing else writes under
+/// this name, so a delete that stops partway leaves a directory the next scan reclaims by name.
+pub const TARGET_TOMBSTONE_NAME: &str = "target.disk-cleanup-tombstone";
 pub const NIX_TMP_PREFIXES: &[&str] = &[
     "nix-shell.",
     "nix-shell-",
@@ -39,6 +48,7 @@ pub const PROJECTS_WALK_ENTRIES_MAX: usize = 500_000;
 pub const TREE_WALK_ENTRIES_MAX: usize = 2_000_000;
 pub const TMP_DIR_ENTRIES_MAX: usize = 100_000;
 pub const RMDIR_BATCH_MAX: usize = 4096;
+pub const CARGO_LOCK_DIRS_MAX: usize = 4096;
 pub const INODES_TRACKED_MAX: usize = 1_000_000;
 pub const CANDIDATES_MAX: usize = 10_000;
 pub const USER_PROFILES_MAX: usize = 8;
@@ -89,6 +99,8 @@ const _: () = assert!(PROJECTS_WALK_ENTRIES_MAX > 0);
 const _: () = assert!(TREE_WALK_ENTRIES_MAX > 0);
 const _: () = assert!(TMP_DIR_ENTRIES_MAX > 0);
 const _: () = assert!(RMDIR_BATCH_MAX > 0);
+const _: () = assert!(CARGO_LOCK_DIRS_MAX > 0);
+const _: () = assert!(CARGO_LOCK_DEPTH_MAX < WALK_DEPTH_MAX);
 const _: () = assert!(INODES_TRACKED_MAX > 0);
 const _: () = assert!(CANDIDATES_MAX > 0);
 const _: () = assert!(USER_PROFILES_MAX >= 2);

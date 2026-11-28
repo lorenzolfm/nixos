@@ -13,10 +13,10 @@ use crate::cleanup::log;
 use crate::constants::{
     CACHEDIR_TAG_SIGNATURE_BYTES, CANDIDATES_MAX, ERRORS_MAX, INODES_TRACKED_MAX, NANOS_PER_SECOND,
     NIX_TMP_PREFIXES, PROJECTS_WALK_ENTRIES_MAX, SKIP_WALK_DIRS, TARGET_MTIME_DEPTH_MAX,
-    TARGET_SKIP_MTIME_CHILDREN, TMP_DIR_ENTRIES_MAX, TREE_WALK_ENTRIES_MAX, WALK_DEPTH_MAX,
-    WATCH_PATHS_MAX,
+    TARGET_SKIP_MTIME_CHILDREN, TARGET_TOMBSTONE_NAME, TMP_DIR_ENTRIES_MAX, TREE_WALK_ENTRIES_MAX,
+    WALK_DEPTH_MAX, WATCH_PATHS_MAX,
 };
-use crate::sys::{self, CargoLockProbe, FilesystemStat};
+use crate::sys::{self, CargoTargetLocks, FilesystemStat};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, DiskPercent, EntryName, NonRootAbsPath, SafeProjectsDir,
     TimestampNs, UserName,
@@ -55,10 +55,18 @@ pub struct TargetCandidate {
     pub size_bytes: u64,
 }
 
+/// A `target/` renamed to `TARGET_TOMBSTONE_NAME` whose delete did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetTombstoneCandidate {
+    pub path: NonRootAbsPath,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProjectScanResult {
     pub stale_results: Vec<(NonRootAbsPath, i128)>,
     pub target_candidates: Vec<TargetCandidate>,
+    pub target_tombstones: Vec<TargetTombstoneCandidate>,
     pub targets_skipped_active_count: u64,
     pub targets_skipped_recent_count: u64,
     pub targets_skipped_unreadable_count: u64,
@@ -286,29 +294,48 @@ pub fn is_cargo_target_dir(target_dir: &NonRootAbsPath) -> bool {
     false
 }
 
-/// Attempt to acquire Cargo's `.cargo-lock` for `target_dir`, returning the full
-/// probe state so callers can hold the lock across re-verification and deletion
-/// and log warnings on symlink/unreadable/unexpected errors.
-pub fn probe_cargo_target_lock(target_dir: &NonRootAbsPath) -> CargoLockProbe {
-    let lock_file = match target_dir.join_relative(Path::new(".cargo-lock")) {
-        Ok(path) => path,
-        Err(err) => return CargoLockProbe::SymlinkOrUnreadable(err),
+/// Whether `dir` is a `target/` this tool renamed for deletion: a real directory named
+/// `TARGET_TOMBSTONE_NAME` beside a `Cargo.toml`. Nothing else writes under that name,
+/// so no Cargo marker, lock, or mtime check applies.
+pub fn is_target_tombstone(dir: &NonRootAbsPath) -> bool {
+    if dir.file_name().as_os_str().as_bytes() != TARGET_TOMBSTONE_NAME.as_bytes() {
+        return false;
+    }
+    let Ok(dir_meta) = fs::symlink_metadata(dir.as_path()) else {
+        return false;
     };
-    let probe = sys::try_acquire_cargo_lock(&lock_file);
+    if !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let cargo_toml = dir.parent().as_path().join("Cargo.toml");
+    fs::symlink_metadata(cargo_toml).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Acquire every Cargo lock file under `target_dir`, returning the full probe state so
+/// callers can hold the locks across re-verification and the rename to a tombstone,
+/// and log warnings on symlink/unreadable/unexpected errors.
+pub fn probe_cargo_target_locks(target_dir: &NonRootAbsPath) -> CargoTargetLocks {
+    let probe = sys::try_acquire_cargo_target_locks(target_dir);
     match &probe {
-        CargoLockProbe::SymlinkOrUnreadable(err) => {
+        CargoTargetLocks::SymlinkOrUnreadable(err) => {
             log(&format!(
-                "warning: cannot safely open {}: {err}; treating target as locked",
-                lock_file.display()
+                "warning: cannot safely open Cargo locks under {}: {err}; treating target as locked",
+                target_dir.display()
             ));
         }
-        CargoLockProbe::UnexpectedError(err) => {
+        CargoTargetLocks::UnexpectedError(err) => {
             log(&format!(
-                "warning: flock check failed on {}: {err}; treating target as locked",
-                lock_file.display()
+                "warning: flock check failed under {}: {err}; treating target as locked",
+                target_dir.display()
             ));
         }
-        CargoLockProbe::NoLockFile | CargoLockProbe::Acquired(_) | CargoLockProbe::Locked => {}
+        CargoTargetLocks::LimitExceeded => {
+            log(&format!(
+                "warning: too many directories to probe for Cargo locks under {}; treating target as locked",
+                target_dir.display()
+            ));
+        }
+        CargoTargetLocks::Held(_) | CargoTargetLocks::Locked => {}
     }
     probe
 }
@@ -676,6 +703,26 @@ pub fn scan_projects(
                 continue;
             }
 
+            if file_name_lossy == TARGET_TOMBSTONE_NAME {
+                if is_target_tombstone(&entry_path) {
+                    if result.target_tombstones.len() < CANDIDATES_MAX {
+                        let size_bytes = dir_disk_usage(&entry_path);
+                        result.target_tombstones.push(TargetTombstoneCandidate {
+                            path: entry_path,
+                            size_bytes,
+                        });
+                    } else if !candidates_limit_reported {
+                        candidates_limit_reported = true;
+                        result.errors.push_truncated(format!(
+                            "scan {}: exceeded {CANDIDATES_MAX} candidate limit",
+                            projects_dir.display()
+                        ));
+                    }
+                }
+                // Never descend into a tombstone: it holds a former `target/`.
+                continue;
+            }
+
             if file_name_lossy.starts_with('.')
                 || SKIP_WALK_DIRS.contains(&file_name_lossy.as_ref())
             {
@@ -684,8 +731,8 @@ pub fn scan_projects(
 
             if file_name_lossy == "target" {
                 if is_cargo_target_dir(&entry_path) {
-                    match probe_cargo_target_lock(&entry_path) {
-                        CargoLockProbe::NoLockFile | CargoLockProbe::Acquired(_) => {
+                    match probe_cargo_target_locks(&entry_path) {
+                        CargoTargetLocks::Held(_) => {
                             match latest_target_mtime_ns(
                                 &entry_path,
                                 target_mtime_max_ns,
@@ -726,9 +773,10 @@ pub fn scan_projects(
                                 }
                             }
                         }
-                        CargoLockProbe::Locked
-                        | CargoLockProbe::SymlinkOrUnreadable(_)
-                        | CargoLockProbe::UnexpectedError(_) => {
+                        CargoTargetLocks::Locked
+                        | CargoTargetLocks::SymlinkOrUnreadable(_)
+                        | CargoTargetLocks::UnexpectedError(_)
+                        | CargoTargetLocks::LimitExceeded => {
                             result.targets_skipped_active_count += 1;
                         }
                     }
@@ -750,6 +798,7 @@ pub fn scan_projects(
 
     assert!(result.stale_results.len() <= CANDIDATES_MAX);
     assert!(result.target_candidates.len() <= CANDIDATES_MAX);
+    assert!(result.target_tombstones.len() <= CANDIDATES_MAX);
     assert!(result.errors.len() <= ERRORS_MAX);
     result
 }

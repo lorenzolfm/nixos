@@ -19,7 +19,7 @@ use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_
 use crate::constants::{
     AGE_DAYS_MAX, CACHEDIR_TAG_SIGNATURE_BYTES, CLI_ARGS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
     NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
-    TARGET_MTIME_DEPTH_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
+    TARGET_MTIME_DEPTH_MAX, TARGET_TOMBSTONE_NAME, USER_GROUPS_MAX, WALK_DEPTH_MAX,
 };
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
 use crate::process::{
@@ -29,11 +29,11 @@ use crate::process::{
 use crate::scan::{
     DiskUsage, ProjectScanConfig, TreeFreshness, compute_disk_usage, default_lock_path,
     inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns, parse_nix_tmp_pid,
-    probe_cargo_target_lock, scan_projects, scan_stale_nix_tmp_dirs,
+    probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
-    self, AdvisoryLock, CargoLockProbe, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
-    RmtreeError, safe_rmtree, safe_rmtree_with_batch_max, safe_rmtree_with_batch_max_and_defer,
+    self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
+    OpenedRmtreeDir, RmtreeError, UnsafeReason, safe_rmtree, safe_rmtree_with_batch_max,
 };
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, EntryName, NixGcAgeDays,
@@ -100,6 +100,8 @@ impl TestFixture {
             vec![b'x'; 8192],
         )
         .expect("write artifact");
+        // Cargo locks each build directory (`target/<profile>/`), never `target/` itself.
+        fs::write(target_raw.join("debug").join(".cargo-lock"), "").expect("write .cargo-lock");
 
         let delta_ns = i128::try_from(finite_non_negative_seconds_to_ns(age_hours * 3600.0))
             .expect("delta fits i128");
@@ -351,19 +353,42 @@ fn rust_target_cleanup_order_recency_and_markers() {
 fn rust_target_holds_and_skips_active_cargo_lock() {
     let fx = TestFixture::new("cargo-lock");
     let projects = fx.projects_dir();
-    let locked_target = fx.make_cargo_project("repo-building", 72.0, Some(".cargo-lock"), true);
+    let locked_target = fx.make_cargo_project("repo-building", 72.0, Some("CACHEDIR.TAG"), true);
+    // Cargo locks every build directory: `target/debug/.cargo-lock` (from the fixture) and,
+    // for a cross build, `target/<triple>/<profile>/`.
+    let debug_lock_path = locked_target
+        .join_relative(Path::new("debug/.cargo-lock"))
+        .expect("debug lock path");
+    let cross_dir = locked_target
+        .as_path()
+        .join("x86_64-unknown-linux-gnu")
+        .join("release");
+    fs::create_dir_all(&cross_dir).expect("mkdir cross profile");
     let lock_path = locked_target
-        .join_relative(Path::new(".cargo-lock"))
-        .expect("lock path");
+        .join_relative(Path::new(
+            "x86_64-unknown-linux-gnu/release/.cargo-build-lock",
+        ))
+        .expect("cross lock path");
+    fs::write(lock_path.as_path(), "").expect("write .cargo-build-lock");
+    set_tree_mtime_ns(
+        locked_target.as_path(),
+        fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND,
+    );
 
-    // Hold an independent kernel flock on `.cargo-lock` via AdvisoryLock.
+    // A build in the cross profile holds only its own lock; the debug lock is free.
     let guard = AdvisoryLock::try_acquire(&lock_path)
         .expect("acquire flock")
         .expect("lock should succeed");
     assert!(matches!(
-        probe_cargo_target_lock(&locked_target),
-        CargoLockProbe::Locked
+        probe_cargo_target_locks(&locked_target),
+        CargoTargetLocks::Locked
     ));
+    assert!(
+        AdvisoryLock::try_acquire(&debug_lock_path)
+            .expect("contend debug lock")
+            .is_some(),
+        "a failed probe must release the locks it already took"
+    );
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
@@ -381,23 +406,36 @@ fn rust_target_holds_and_skips_active_cargo_lock() {
 
     drop(guard);
 
-    // Acquiring via `probe_cargo_target_lock` keeps `.cargo-lock` locked until dropped.
-    let held = match probe_cargo_target_lock(&locked_target) {
-        CargoLockProbe::Acquired(lock) => lock,
-        other => panic!("expected Acquired, got {other:?}"),
+    // Acquiring via `probe_cargo_target_locks` keeps every lock held until dropped.
+    let held = match probe_cargo_target_locks(&locked_target) {
+        CargoTargetLocks::Held(locks) => locks,
+        other => panic!("expected Held, got {other:?}"),
     };
-    assert!(
-        AdvisoryLock::try_acquire(&lock_path)
-            .expect("contend lock")
-            .is_none(),
-        "HeldCargoLock must remain locked until dropped"
-    );
+    assert_eq!(held.len(), 2);
+    for path in [&lock_path, &debug_lock_path] {
+        assert!(
+            AdvisoryLock::try_acquire(path)
+                .expect("contend lock")
+                .is_none(),
+            "HeldCargoLocks must keep {} locked until dropped",
+            path.display()
+        );
+    }
     drop(held);
 
-    // Now that `.cargo-lock` is free, cleanup acquires/holds it and deletes `target/` cleanly.
+    // Now that every lock is free, cleanup holds them, renames `target/` to a tombstone,
+    // and deletes the tombstone.
     let stats_after = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert_eq!(stats_after.targets_removed.count(), 1);
+    assert!(stats_after.errors.is_empty(), "{:?}", stats_after.errors);
     assert!(!locked_target.as_path().exists());
+    assert!(
+        !locked_target
+            .parent()
+            .as_path()
+            .join(TARGET_TOMBSTONE_NAME)
+            .exists()
+    );
 }
 
 #[test]
@@ -576,7 +614,7 @@ fn safe_rmtree_refuses_symlinks_forbidden_paths_preserves_parent_perms_and_batch
     let tmp_system_path = NonRootAbsPath::from_absolute(Path::new("/tmp")).expect("/tmp");
     assert!(matches!(
         safe_rmtree(&tmp_system_path),
-        Err(RmtreeError::UnsafePath(_))
+        Err(RmtreeError::UnsafePath(UnsafeReason::SystemPath(_)))
     ));
 
     let link_path = fx
@@ -586,7 +624,9 @@ fn safe_rmtree_refuses_symlinks_forbidden_paths_preserves_parent_perms_and_batch
     symlink(&outside, link_path.as_path()).expect("symlink sneaky-link");
     assert!(matches!(
         safe_rmtree(&link_path),
-        Err(RmtreeError::UnsafePath(_))
+        Err(RmtreeError::UnsafePath(
+            UnsafeReason::NotDirectoryOrSymlink(_)
+        ))
     ));
     assert!(sentinel.exists());
 
@@ -597,7 +637,9 @@ fn safe_rmtree_refuses_symlinks_forbidden_paths_preserves_parent_perms_and_batch
     fs::write(regular_file.as_path(), "file").expect("write regular_file");
     assert!(matches!(
         safe_rmtree(&regular_file),
-        Err(RmtreeError::UnsafePath(_))
+        Err(RmtreeError::UnsafePath(
+            UnsafeReason::NotDirectoryOrSymlink(_)
+        ))
     ));
     assert!(regular_file.as_path().exists());
 
@@ -835,15 +877,15 @@ fn parse_args_rejects_invalid_bounds_cross_role_flags_and_system_roots() {
 fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
     let fx = TestFixture::new("fail-closed");
     let projects = fx.projects_dir();
-    let target = fx.make_cargo_project("repo-err", 72.0, Some(".cargo-lock"), true);
+    let target = fx.make_cargo_project("repo-err", 72.0, Some("CACHEDIR.TAG"), true);
 
     // Symlink `.cargo-lock` must fail closed AND report `SymlinkOrUnreadable` (not silent `Locked`).
-    let lock_path = target.as_path().join(".cargo-lock");
+    let lock_path = target.as_path().join("debug").join(".cargo-lock");
     fs::remove_file(&lock_path).expect("remove lock file");
     symlink("/etc/passwd", &lock_path).expect("symlink .cargo-lock");
     assert!(matches!(
-        probe_cargo_target_lock(&target),
-        CargoLockProbe::SymlinkOrUnreadable(_)
+        probe_cargo_target_locks(&target),
+        CargoTargetLocks::SymlinkOrUnreadable(_)
     ));
     fs::remove_file(&lock_path).expect("remove symlink");
     fs::write(&lock_path, "").expect("restore regular .cargo-lock");
@@ -860,8 +902,8 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
         // Unreadable `.cargo-lock` must fail closed as `SymlinkOrUnreadable`.
         chmod(&lock_path, 0o000);
         assert!(matches!(
-            probe_cargo_target_lock(&target),
-            CargoLockProbe::SymlinkOrUnreadable(_)
+            probe_cargo_target_locks(&target),
+            CargoTargetLocks::SymlinkOrUnreadable(_)
         ));
         chmod(&lock_path, 0o644);
         set_mtime_ns(
@@ -874,17 +916,21 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
         );
 
         // Unreadable inner subdirectory inside target/ must fail closed as `Unreadable`
-        // and count under `targets_skipped_unreadable_count` (NOT `recent`).
-        let locked_subdir = target.as_path().join("debug").join("unreadable-sub");
+        // and count under `targets_skipped_unreadable_count` (NOT `recent`). It sits below
+        // the levels probed for Cargo locks, so only the mtime walk reaches it.
+        let locked_subdir = target
+            .as_path()
+            .join("debug")
+            .join("build")
+            .join("unreadable-sub");
         fs::create_dir_all(&locked_subdir).expect("mkdir unreadable-sub");
-        set_mtime_ns(
-            &locked_subdir,
-            fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND,
-        );
-        set_mtime_ns(
-            &target.as_path().join("debug"),
-            fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND,
-        );
+        for dir in [
+            locked_subdir.clone(),
+            target.as_path().join("debug").join("build"),
+            target.as_path().join("debug"),
+        ] {
+            set_mtime_ns(&dir, fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND);
+        }
         chmod(&locked_subdir, 0o000);
 
         assert!(matches!(
@@ -1514,19 +1560,20 @@ fn fifos_non_regular_locks_readonly_lockfile_and_dirfd_tmp_inspection() {
     make_fifo(&fifo_tag);
     assert!(!is_cargo_target_dir(&fifo_target));
 
-    let fifo_cargo_lock = fifo_target.as_path().join(".cargo-lock");
+    let fifo_cargo_lock = fifo_target.as_path().join("debug").join(".cargo-lock");
+    fs::remove_file(&fifo_cargo_lock).expect("remove fixture .cargo-lock");
     make_fifo(&fifo_cargo_lock);
     assert!(matches!(
-        probe_cargo_target_lock(&fifo_target),
-        CargoLockProbe::SymlinkOrUnreadable(_)
+        probe_cargo_target_locks(&fifo_target),
+        CargoTargetLocks::SymlinkOrUnreadable(_)
     ));
 
     // Directory named `.cargo-lock` must also fail closed as non-regular.
     fs::remove_file(&fifo_cargo_lock).expect("remove fifo .cargo-lock");
     fs::create_dir(&fifo_cargo_lock).expect("mkdir .cargo-lock");
     assert!(matches!(
-        probe_cargo_target_lock(&fifo_target),
-        CargoLockProbe::SymlinkOrUnreadable(_)
+        probe_cargo_target_locks(&fifo_target),
+        CargoTargetLocks::SymlinkOrUnreadable(_)
     ));
 
     // 3. `inspect_tmp_tree` anchors with `O_NOFOLLOW`: refuses root symlinks and never follows nested symlinks.
@@ -1563,8 +1610,8 @@ fn fifos_non_regular_locks_readonly_lockfile_and_dirfd_tmp_inspection() {
 }
 
 #[test]
-fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
-    let fx = TestFixture::new("deep-cargo-defer-vanish");
+fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
+    let fx = TestFixture::new("deep-cargo-tombstone-vanish");
     let projects = fx.projects_dir();
     let cutoff_ns = fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND;
     let old_mtime_ns = fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND;
@@ -1613,53 +1660,111 @@ fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
         TreeFreshness::Unreadable(_)
     ));
 
-    // 2. Deferred `.cargo-lock` must remain linked on disk until all subdirectories finish deleting
-    //    (even with `batch_max = 1`). When a nested subdir aborts deletion (max depth exceeded),
-    //    other top-level files are removed while `.cargo-lock` is still present.
-    let defer_dir = fx
-        .root
-        .join_relative(Path::new("defer-abort"))
-        .expect("defer-abort");
-    let mut deep_chain = defer_dir.as_path().to_path_buf();
+    // 2. A delete that stops partway (max depth exceeded) leaves the renamed tombstone, not a
+    //    `target/` that has lost its Cargo markers. The next scan finds the tombstone by name
+    //    and reclaims it without needing any marker, lock, or mtime check.
+    let abort_target = fx.make_cargo_project("repo-abort", 72.0, Some("CACHEDIR.TAG"), true);
+    let tombstone_path = abort_target.parent().as_path().join(TARGET_TOMBSTONE_NAME);
+    let mut deep_chain = abort_target.as_path().join("debug").join("build");
     for level in 0..=WALK_DEPTH_MAX {
         deep_chain.push(format!("d{level}"));
     }
     fs::create_dir_all(&deep_chain).expect("mkdir over-deep chain");
-    let cargo_lock = defer_dir.as_path().join(".cargo-lock");
-    let other_top_file = defer_dir.as_path().join("CACHEDIR.TAG");
-    fs::write(&cargo_lock, "").expect("write .cargo-lock");
-    fs::write(&other_top_file, "tag").expect("write CACHEDIR.TAG");
-    let lock_name = EntryName::try_from_bytes(b".cargo-lock").expect("valid entry name");
+    set_tree_mtime_ns(abort_target.as_path(), old_mtime_ns);
 
+    let cutoffs = UserCleanupCutoffs::new(
+        fx.now_ns,
+        AgeDurationNs::DEFAULT_RESULT,
+        AgeDurationNs::DEFAULT_TARGET,
+    );
+    let scan_config = ProjectScanConfig {
+        now_ns: fx.now_ns,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let aborted = apply_user_cleanup(
+        &projects,
+        &scan_projects(&projects, &scan_config),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        cutoffs,
+        deadline,
+    );
+    assert_eq!(aborted.targets_removed, RemovedBatch::None);
+    assert_eq!(aborted.errors.len(), 1);
+    assert!(
+        aborted.errors.iter().next().is_some_and(|e| {
+            e.as_str().contains(TARGET_TOMBSTONE_NAME) && e.as_str().contains("exceeded max depth")
+        }),
+        "{:?}",
+        aborted.errors
+    );
+    assert!(!abort_target.as_path().exists());
+    assert!(tombstone_path.is_dir());
+
+    let rescan = scan_projects(&projects, &scan_config);
+    assert!(rescan.target_candidates.is_empty());
+    assert_eq!(rescan.target_tombstones.len(), 1);
+    assert!(
+        rescan
+            .target_tombstones
+            .first()
+            .is_some_and(|tombstone| tombstone.path.as_path() == tombstone_path)
+    );
+
+    // Once the over-deep chain is gone, the sweep removes the tombstone.
+    fs::remove_dir_all(tombstone_path.join("debug").join("build").join("d0"))
+        .expect("trim over-deep chain");
+    let swept = apply_user_cleanup(
+        &projects,
+        &rescan,
+        &[],
+        NixGcAgeDays::DEFAULT,
+        cutoffs,
+        deadline,
+    );
+    assert!(swept.errors.is_empty(), "{:?}", swept.errors);
+    assert_eq!(swept.targets_removed.count(), 1);
+    assert!(!tombstone_path.exists());
+
+    // The rename never replaces an existing tombstone, and leaves `target/` in place.
+    let blocked_target = fx.make_cargo_project("repo-blocked", 72.0, Some("CACHEDIR.TAG"), true);
+    let blocking_tombstone = blocked_target
+        .parent()
+        .as_path()
+        .join(TARGET_TOMBSTONE_NAME);
+    fs::create_dir(&blocking_tombstone).expect("mkdir existing tombstone");
+    fs::write(blocking_tombstone.join("keep.o"), "obj").expect("write keep.o");
+    let locks = match probe_cargo_target_locks(&blocked_target) {
+        CargoTargetLocks::Held(locks) => locks,
+        other => panic!("expected Held, got {other:?}"),
+    };
+    assert_eq!(locks.len(), 1);
+    let opened = OpenedRmtreeDir::open_under(projects.as_abs(), &blocked_target)
+        .expect("open blocked target")
+        .expect("blocked target exists");
     assert!(matches!(
-        safe_rmtree_with_batch_max_and_defer(&defer_dir, 1, Some(&lock_name)),
-        Err(RmtreeError::UnsafePath(_))
+        opened.rename_to_tombstone(&locks),
+        Err(RmtreeError::UnsafePath(UnsafeReason::TombstoneExists(_)))
     ));
-    assert!(
-        cargo_lock.exists(),
-        ".cargo-lock must stay linked while subdirectory deletion is in progress or fails"
-    );
-    assert!(
-        !other_top_file.exists(),
-        "non-deferred top-level files should still be unlinked normally"
-    );
+    drop(locks);
+    assert!(blocked_target.as_path().join("CACHEDIR.TAG").exists());
+    assert!(blocking_tombstone.join("keep.o").exists());
 
-    // Normal deferred deletion with `batch_max = 1` removes subdirs and then `.cargo-lock` + root.
-    let defer_ok = fx
-        .root
-        .join_relative(Path::new("defer-ok"))
-        .expect("defer-ok");
-    fs::create_dir_all(defer_ok.as_path().join("debug").join("sub")).expect("mkdir defer-ok");
-    fs::write(defer_ok.as_path().join(".cargo-lock"), "").expect("write .cargo-lock");
-    fs::write(defer_ok.as_path().join("CACHEDIR.TAG"), "tag").expect("write CACHEDIR.TAG");
-    fs::write(
-        defer_ok.as_path().join("debug").join("sub").join("a.o"),
-        "obj",
-    )
-    .expect("write a.o");
-    safe_rmtree_with_batch_max_and_defer(&defer_ok, 1, Some(&lock_name))
-        .expect("deferred rmtree with batch_max=1 succeeds");
-    assert!(!defer_ok.as_path().exists());
+    // A full run sweeps the old tombstone first, then renames and removes `target/`.
+    let both = apply_user_cleanup(
+        &projects,
+        &scan_projects(&projects, &scan_config),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        cutoffs,
+        deadline,
+    );
+    assert!(both.errors.is_empty(), "{:?}", both.errors);
+    assert_eq!(both.targets_removed.count(), 2);
+    assert!(!blocked_target.as_path().exists());
+    assert!(!blocking_tombstone.exists());
 
     // 3. Vanished `/tmp/nix-*` dir and vanished `result` symlink skip cleanly without errors,
     //    and `owner_filter_uid` mismatch skips deletion cleanly.
