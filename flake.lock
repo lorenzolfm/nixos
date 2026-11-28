@@ -496,11 +496,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795895785,
-        "narHash": "sha256-ToEXf7LQrMvE0B9m3xoWlC5wKnRWa+gYZn1Ivh+etqI=",
+        "lastModified": 1795899661,
+        "narHash": "sha256-1QQU8dnB99y2pnvMjaIyZC4f8WPkBSM4gUBOMVBWF3E=",
         "owner": "lorenzolfm",
         "repo": "lune",
-        "rev": "f9cad5aa345f497fa8d75a753a98fcba88a6ec1f",
+        "rev": "ef56716ba7249c382819be828e61c537362e2941",
         "type": "github"
       },
       "original": {
