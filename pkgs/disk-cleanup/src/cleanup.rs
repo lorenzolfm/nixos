@@ -19,15 +19,15 @@ use crate::process::{
 };
 use crate::scan::{
     DiskUsage, ProjectScanConfig, ProjectScanResult, TreeFreshness, inspect_open_tmp_tree,
-    is_cargo_target_dir, latest_target_mtime_ns, parse_nix_tmp_pid, probe_cargo_target_lock,
-    scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
+    is_cargo_target_dir, is_target_tombstone, latest_target_mtime_ns, parse_nix_tmp_pid,
+    probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
 };
 use crate::sys::{
-    self, CargoLockProbe, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
+    self, CargoTargetLocks, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, EntryName, NixGcAgeDays, NonRootAbsPath,
-    RemovedBatch, SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, NixGcAgeDays, NonRootAbsPath, RemovedBatch,
+    SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -497,6 +497,7 @@ pub fn log_user_dry_run(
 ) -> UserPhaseStats {
     assert!(scan.stale_results.len() <= CANDIDATES_MAX);
     assert!(scan.target_candidates.len() <= CANDIDATES_MAX);
+    assert!(scan.target_tombstones.len() <= CANDIDATES_MAX);
     assert!(profiles.len() <= USER_PROFILES_MAX);
 
     let mut stats = UserPhaseStats::new(CleanupMode::DryRun);
@@ -512,6 +513,15 @@ pub fn log_user_dry_run(
             link_path.display()
         ));
         stats.result_links_removed_count += 1;
+    }
+
+    for tombstone in &scan.target_tombstones {
+        log(&format!(
+            "[dry-run] would remove leftover Rust target/ tombstone: {} ({})",
+            tombstone.path.display(),
+            format_bytes(tombstone.size_bytes)
+        ));
+        stats.targets_removed.record(tombstone.size_bytes);
     }
 
     for candidate in &scan.target_candidates {
@@ -541,6 +551,43 @@ pub fn log_user_dry_run(
     stats
 }
 
+/// Delete a `target/` tombstone left by an earlier run whose delete stopped partway.
+fn remove_target_tombstone(
+    projects_dir: &SafeProjectsDir,
+    path: &NonRootAbsPath,
+    size_bytes: u64,
+    stats: &mut UserPhaseStats,
+) {
+    if !is_target_tombstone(path) {
+        return;
+    }
+    let opened = match OpenedRmtreeDir::open_under(projects_dir.as_abs(), path) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return,
+        Err(err) => {
+            stats
+                .errors
+                .push_truncated(format!("rmtree {}: {err}", path.display()));
+            return;
+        }
+    };
+    match opened.remove_all() {
+        Ok(()) => {
+            log(&format!(
+                "removed leftover Rust target/ tombstone: {} ({})",
+                path.display(),
+                format_bytes(size_bytes)
+            ));
+            stats.targets_removed.record(size_bytes);
+        }
+        Err(err) => {
+            stats
+                .errors
+                .push_truncated(format!("rmtree {}: {err}", path.display()));
+        }
+    }
+}
+
 /// Apply Phase 1 deletions after re-verifying safety preconditions at use time.
 pub fn apply_user_cleanup(
     projects_dir: &SafeProjectsDir,
@@ -552,6 +599,7 @@ pub fn apply_user_cleanup(
 ) -> UserPhaseStats {
     assert!(scan.stale_results.len() <= CANDIDATES_MAX);
     assert!(scan.target_candidates.len() <= CANDIDATES_MAX);
+    assert!(scan.target_tombstones.len() <= CANDIDATES_MAX);
     assert!(profiles.len() <= USER_PROFILES_MAX);
 
     let mut stats = UserPhaseStats::new(CleanupMode::Apply);
@@ -593,16 +641,26 @@ pub fn apply_user_cleanup(
         }
     }
 
+    // Leftover tombstones first, so a `target/` rebuilt beside one can be renamed below.
+    for tombstone in &scan.target_tombstones {
+        remove_target_tombstone(
+            projects_dir,
+            &tombstone.path,
+            tombstone.size_bytes,
+            &mut stats,
+        );
+    }
+
     for candidate in &scan.target_candidates {
-        // Acquire and HOLD `.cargo-lock` across marker re-verification, mtime
-        // re-check, and `safe_rmtree_under` so a newly starting Cargo build
-        // blocks on `.cargo-lock` instead of racing with deletion.
-        let _held_cargo_lock = match probe_cargo_target_lock(&candidate.path) {
-            CargoLockProbe::NoLockFile => None,
-            CargoLockProbe::Acquired(guard) => Some(guard),
-            CargoLockProbe::Locked
-            | CargoLockProbe::SymlinkOrUnreadable(_)
-            | CargoLockProbe::UnexpectedError(_) => {
+        // Acquire and HOLD every Cargo lock under `target/` across marker re-verification,
+        // the mtime re-check, and the rename to a tombstone, so no build is running when
+        // `target/` leaves Cargo's path. A build that starts afterwards gets a fresh `target/`.
+        let held_cargo_locks = match probe_cargo_target_locks(&candidate.path) {
+            CargoTargetLocks::Held(locks) => locks,
+            CargoTargetLocks::Locked
+            | CargoTargetLocks::SymlinkOrUnreadable(_)
+            | CargoTargetLocks::UnexpectedError(_)
+            | CargoTargetLocks::LimitExceeded => {
                 stats.targets_skipped_active_count += 1;
                 log(&format!(
                     "skipped Rust target/ (build started or lock unreadable): {}",
@@ -654,14 +712,28 @@ pub fn apply_user_cleanup(
 
         let age = format_age(cutoffs.now_ns().age_since(refreshed_mtime_ns));
         let size_text = format_bytes(candidate.size_bytes);
-        let cargo_lock_name =
-            EntryName::try_from_bytes(b".cargo-lock").expect(".cargo-lock is a valid EntryName");
-        let defer_root_file = _held_cargo_lock.as_ref().map(|_| &cargo_lock_name);
-        match sys::safe_rmtree_under_defer_root_file(
-            projects_dir.as_abs(),
-            &candidate.path,
-            defer_root_file,
-        ) {
+        let opened = match OpenedRmtreeDir::open_under(projects_dir.as_abs(), &candidate.path) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => continue,
+            Err(err) => {
+                stats
+                    .errors
+                    .push_truncated(format!("rmtree {}: {err}", candidate.path.display()));
+                continue;
+            }
+        };
+        let tombstone = match opened.rename_to_tombstone(&held_cargo_locks) {
+            Ok(tombstone) => tombstone,
+            Err(err) => {
+                stats.errors.push_truncated(format!(
+                    "rename {} to tombstone: {err}",
+                    candidate.path.display()
+                ));
+                continue;
+            }
+        };
+        let tombstone_path = tombstone.display_path().clone();
+        match tombstone.remove_all() {
             Ok(()) => {
                 log(&format!(
                     "removed Rust target/: {} ({size_text}, idle {age})",
@@ -670,11 +742,13 @@ pub fn apply_user_cleanup(
                 stats.targets_removed.record(candidate.size_bytes);
             }
             Err(err) => {
-                stats
-                    .errors
-                    .push_truncated(format!("rmtree {}: {err}", candidate.path.display()));
+                stats.errors.push_truncated(format!(
+                    "rmtree {}: {err} (left for the next run)",
+                    tombstone_path.display()
+                ));
             }
         }
+        drop(held_cargo_locks);
     }
 
     if !profiles.is_empty() {

@@ -17,7 +17,8 @@ use std::process::Command;
 use std::ptr;
 
 use crate::constants::{
-    NANOS_PER_SECOND, PASSWD_BUFFER_BYTES_INITIAL, PASSWD_BUFFER_BYTES_MAX, RMDIR_BATCH_MAX,
+    CARGO_LOCK_DEPTH_MAX, CARGO_LOCK_DIRS_MAX, CARGO_LOCK_FILE_NAMES, NANOS_PER_SECOND,
+    PASSWD_BUFFER_BYTES_INITIAL, PASSWD_BUFFER_BYTES_MAX, RMDIR_BATCH_MAX, TARGET_TOMBSTONE_NAME,
     TREE_WALK_ENTRIES_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
 };
 use crate::types::{AbsPath, EntryName, NonRootAbsPath, UserName};
@@ -178,14 +179,105 @@ pub struct FilesystemStat {
 
 #[derive(Debug)]
 pub enum RmtreeError {
-    UnsafePath(String),
+    UnsafePath(UnsafeReason),
     Io(io::Error),
+}
+
+/// Why a tree delete refused to start or stopped partway.
+#[derive(Debug)]
+pub enum UnsafeReason {
+    SystemPath(NonRootAbsPath),
+    ResolvedSystemPath(AbsPath),
+    OutsideAnchor {
+        target: NonRootAbsPath,
+        anchor: AbsPath,
+    },
+    SymlinkedParent(NonRootAbsPath),
+    NotDirectoryOrSymlink(PathBuf),
+    IterationsExceeded(NonRootAbsPath),
+    DepthExceeded(NonRootAbsPath),
+    EntriesExceeded(NonRootAbsPath),
+    MountpointCrossed(EntryName),
+    RootChangedBeforeRename(NonRootAbsPath),
+    RootChangedBeforeRmdir(NonRootAbsPath),
+    TombstoneExists(NonRootAbsPath),
+}
+
+impl fmt::Display for UnsafeReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SystemPath(path) => {
+                write!(
+                    formatter,
+                    "refusing to rmtree system path: {}",
+                    path.display()
+                )
+            }
+            Self::ResolvedSystemPath(path) => write!(
+                formatter,
+                "refusing to rmtree resolved system path: {}",
+                path.display()
+            ),
+            Self::OutsideAnchor { target, anchor } => write!(
+                formatter,
+                "refusing to rmtree {} outside anchor {}",
+                target.display(),
+                anchor.display()
+            ),
+            Self::SymlinkedParent(target) => write!(
+                formatter,
+                "refusing to traverse symlinked parent of {}",
+                target.display()
+            ),
+            Self::NotDirectoryOrSymlink(path) => write!(
+                formatter,
+                "refusing to rmtree non-directory or symlink: {}",
+                path.display()
+            ),
+            Self::IterationsExceeded(root) => write!(
+                formatter,
+                "safe_rmtree exceeded iteration limit on {}",
+                root.display()
+            ),
+            Self::DepthExceeded(root) => write!(
+                formatter,
+                "safe_rmtree exceeded max depth {WALK_DEPTH_MAX} inside {}",
+                root.display()
+            ),
+            Self::EntriesExceeded(root) => write!(
+                formatter,
+                "safe_rmtree exceeded {TREE_WALK_ENTRIES_MAX} entries limit on {}",
+                root.display()
+            ),
+            Self::MountpointCrossed(entry) => {
+                write!(
+                    formatter,
+                    "refusing to cross mountpoint during rmtree: {entry}"
+                )
+            }
+            Self::RootChangedBeforeRename(root) => write!(
+                formatter,
+                "directory entry changed before rename: {}",
+                root.display()
+            ),
+            Self::RootChangedBeforeRmdir(root) => write!(
+                formatter,
+                "directory entry changed before rmdir: {}",
+                root.display()
+            ),
+            Self::TombstoneExists(tombstone) => write!(
+                formatter,
+                "refusing to replace existing tombstone: {}",
+                tombstone.display()
+            ),
+        }
+    }
 }
 
 impl fmt::Display for RmtreeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsafePath(message) => formatter.write_str(message),
+            Self::UnsafePath(reason) => reason.fmt(formatter),
             Self::Io(err) => err.fmt(formatter),
         }
     }
@@ -281,9 +373,9 @@ impl Drop for AdvisoryLock {
     }
 }
 
-/// Exclusive advisory `flock` held on a Cargo `.cargo-lock` file across re-check and deletion.
+/// Exclusive advisory `flock` held on one Cargo lock file across re-check and deletion.
 #[derive(Debug)]
-pub struct HeldCargoLock {
+struct HeldCargoLock {
     fd: OwnedFd,
     path: NonRootAbsPath,
 }
@@ -302,27 +394,129 @@ impl Drop for HeldCargoLock {
     }
 }
 
-/// Outcome of attempting to acquire an exclusive `flock` on Cargo's `.cargo-lock`.
+/// Every Cargo lock file found under one `target/`, each held exclusively until dropped.
+///
+/// May be empty: a `target/` with no lock file has no build that could hold one.
 #[derive(Debug)]
-pub enum CargoLockProbe {
-    /// `.cargo-lock` does not exist inside the target directory.
+pub struct HeldCargoLocks {
+    // Read only by `Drop`: each guard releases its `flock` when this set is dropped.
+    _locks: Vec<HeldCargoLock>,
+}
+
+#[cfg(test)]
+impl HeldCargoLocks {
+    pub fn len(&self) -> usize {
+        self._locks.len()
+    }
+}
+
+/// Outcome of locking every Cargo lock file under a `target/`.
+#[derive(Debug)]
+pub enum CargoTargetLocks {
+    /// Every lock file found is held until the guard is dropped.
+    Held(HeldCargoLocks),
+    /// Another process (an active Cargo build) holds at least one lock.
+    Locked,
+    /// Opening a lock file or listing a build directory failed (`ELOOP`, `EACCES`, a FIFO or
+    /// a directory in place of the file, etc.); fail closed.
+    SymlinkOrUnreadable(io::Error),
+    /// Unexpected `flock` error (e.g., `ENOLCK`); caller logs warning and fails closed.
+    UnexpectedError(io::Error),
+    /// More than `CARGO_LOCK_DIRS_MAX` directories to probe; fail closed.
+    LimitExceeded,
+}
+
+/// Acquire every Cargo lock file in `target_dir` and in its directories up to
+/// `CARGO_LOCK_DEPTH_MAX` levels down (`target/<profile>/`, `target/<triple>/<profile>/`).
+///
+/// Cargo locks each build directory, not `target/` itself, so holding only one lock leaves
+/// every other profile free to start building during deletion. Returns as soon as one lock
+/// is unavailable; the locks already taken are released on drop.
+pub fn try_acquire_cargo_target_locks(target_dir: &NonRootAbsPath) -> CargoTargetLocks {
+    let mut held = Vec::new();
+    let mut level: Vec<NonRootAbsPath> = vec![target_dir.clone()];
+    let mut dirs_count: usize = 1;
+
+    for depth in 0..=CARGO_LOCK_DEPTH_MAX {
+        let mut next_level = Vec::new();
+        for dir in &level {
+            for lock_name in CARGO_LOCK_FILE_NAMES {
+                let lock_file = match dir.join_relative(Path::new(lock_name)) {
+                    Ok(path) => path,
+                    Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+                };
+                match try_acquire_cargo_lock(&lock_file) {
+                    CargoLockProbe::NoLockFile => {}
+                    CargoLockProbe::Acquired(lock) => held.push(lock),
+                    CargoLockProbe::Locked => return CargoTargetLocks::Locked,
+                    CargoLockProbe::SymlinkOrUnreadable(err) => {
+                        return CargoTargetLocks::SymlinkOrUnreadable(err);
+                    }
+                    CargoLockProbe::UnexpectedError(err) => {
+                        return CargoTargetLocks::UnexpectedError(err);
+                    }
+                }
+            }
+            if depth == CARGO_LOCK_DEPTH_MAX {
+                continue;
+            }
+            let entries = match fs::read_dir(dir.as_path()) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+                };
+                // `DirEntry::file_type` does not follow symlinks, so a symlinked
+                // directory is never probed.
+                let is_dir = match entry.file_type() {
+                    Ok(file_type) => file_type.is_dir(),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+                };
+                if !is_dir {
+                    continue;
+                }
+                dirs_count = dirs_count.saturating_add(1);
+                if dirs_count > CARGO_LOCK_DIRS_MAX {
+                    return CargoTargetLocks::LimitExceeded;
+                }
+                let child_name = match EntryName::try_from_os_str(&entry.file_name()) {
+                    Ok(name) => name,
+                    Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+                };
+                match dir.join_entry(&child_name) {
+                    Ok(child) => next_level.push(child),
+                    Err(err) => return CargoTargetLocks::SymlinkOrUnreadable(err),
+                }
+            }
+        }
+        level = next_level;
+    }
+
+    CargoTargetLocks::Held(HeldCargoLocks { _locks: held })
+}
+
+/// Outcome of attempting to acquire an exclusive `flock` on one Cargo lock file.
+#[derive(Debug)]
+enum CargoLockProbe {
+    /// The lock file does not exist.
     NoLockFile,
     /// Exclusive lock acquired and held until the guard is dropped.
     Acquired(HeldCargoLock),
     /// Another process (active Cargo build) holds the lock.
     Locked,
-    /// Opening `.cargo-lock` failed (`ELOOP` symlink, `EACCES` unreadable, etc.); fail closed.
+    /// Opening the lock file failed (`ELOOP` symlink, `EACCES` unreadable, etc.); fail closed.
     SymlinkOrUnreadable(io::Error),
-    /// Unexpected `flock` error (e.g., `ENOLCK`); caller logs warning and fails closed.
+    /// Unexpected `flock` error (e.g., `ENOLCK`); fail closed.
     UnexpectedError(io::Error),
 }
 
 /// Acquire an exclusive non-blocking `flock` on `lock_file` without following symlinks.
-///
-/// Unlike a drop-immediately probe, `CargoLockProbe::Acquired` keeps the lock held
-/// until dropped so callers can re-verify recency and delete `target/` while
-/// blocking any newly starting Cargo build on `.cargo-lock`.
-pub fn try_acquire_cargo_lock(lock_file: &NonRootAbsPath) -> CargoLockProbe {
+fn try_acquire_cargo_lock(lock_file: &NonRootAbsPath) -> CargoLockProbe {
     let c_path = lock_file.as_abs().to_cstring();
     // `O_NONBLOCK` prevents blocking indefinitely if `.cargo-lock` is replaced with a FIFO.
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
@@ -926,11 +1120,10 @@ impl OpenedRmtreeDir {
             .as_path()
             .strip_prefix(anchor_root.as_path())
             .map_err(|_| {
-                RmtreeError::UnsafePath(format!(
-                    "refusing to rmtree {} outside anchor {}",
-                    target.display(),
-                    anchor_root.display()
-                ))
+                RmtreeError::UnsafePath(UnsafeReason::OutsideAnchor {
+                    target: target.clone(),
+                    anchor: anchor_root.clone(),
+                })
             })?;
         let top_parent_fd = match open_dir_nofollow_from(anchor_root, rel_parent) {
             Ok(fd) => fd,
@@ -939,9 +1132,8 @@ impl OpenedRmtreeDir {
                 if err.raw_os_error() == Some(libc::ELOOP)
                     || err.raw_os_error() == Some(libc::ENOTDIR) =>
             {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "refusing to traverse symlinked parent of {}",
-                    target.display()
+                return Err(RmtreeError::UnsafePath(UnsafeReason::SymlinkedParent(
+                    target.clone(),
                 )));
             }
             Err(err) => return Err(RmtreeError::Io(err)),
@@ -972,6 +1164,57 @@ impl OpenedRmtreeDir {
         self.root_stat
     }
 
+    /// The path this directory had when opened, or its tombstone path after a rename.
+    pub const fn display_path(&self) -> &NonRootAbsPath {
+        &self.display_root
+    }
+
+    /// Rename this pinned `target/` to `TARGET_TOMBSTONE_NAME` beside it, never replacing an
+    /// existing entry, and return the same pinned directory under its new name.
+    ///
+    /// `_locks` proves every Cargo lock under the directory is held, so no build is running
+    /// at the moment of the rename. A build that starts afterwards creates a fresh `target/`
+    /// instead of writing into the tree being deleted, and a delete that stops partway leaves
+    /// a directory that the next scan reclaims by name, without needing any Cargo marker.
+    pub fn rename_to_tombstone(self, _locks: &HeldCargoLocks) -> Result<Self, RmtreeError> {
+        let tombstone_name = EntryName::try_from_bytes(TARGET_TOMBSTONE_NAME.as_bytes())?;
+        let display_tombstone = self.display_root.parent().join_entry(&tombstone_name)?;
+        let parent_fd = self.top_parent_fd.as_raw_fd();
+
+        if !entry_is_pinned_dir(parent_fd, &self.root_name, self.root_stat)? {
+            return Err(RmtreeError::UnsafePath(
+                UnsafeReason::RootChangedBeforeRename(self.display_root),
+            ));
+        }
+        if let Err(err) = rename_noreplace_at(parent_fd, &self.root_name, &tombstone_name) {
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                return Err(RmtreeError::UnsafePath(UnsafeReason::TombstoneExists(
+                    display_tombstone,
+                )));
+            }
+            return Err(RmtreeError::Io(err));
+        }
+        // A rename swap between the check above and `rename` would have moved an uninspected
+        // directory; move it back under its own name and refuse.
+        if !entry_is_pinned_dir(parent_fd, &tombstone_name, self.root_stat)? {
+            if let Err(err) = rename_noreplace_at(parent_fd, &tombstone_name, &self.root_name) {
+                eprintln!(
+                    "disk-cleanup: warning: could not rename {} back: {err}",
+                    display_tombstone.display()
+                );
+            }
+            return Err(RmtreeError::UnsafePath(
+                UnsafeReason::RootChangedBeforeRename(self.display_root),
+            ));
+        }
+
+        Ok(Self {
+            root_name: tombstone_name,
+            display_root: display_tombstone,
+            ..self
+        })
+    }
+
     /// Open a fresh rewound `OpenDir` stream over this pinned directory descriptor.
     pub fn dup_open_dir(&self) -> io::Result<OpenDir> {
         OpenDir::from_dup_fd(self.root_fd.as_raw_fd())
@@ -986,56 +1229,8 @@ impl OpenedRmtreeDir {
             self.root_stat,
             &self.display_root,
             RMDIR_BATCH_MAX,
-            None,
         )
     }
-}
-
-/// Delete a real directory tree under `anchor_root`, walking intermediate parent
-/// components from `anchor_root` with `O_NOFOLLOW` so parent-symlink swaps
-/// cannot redirect deletion outside the scanned root.
-///
-/// When `defer_root_file` is `Some(name)` (such as `.cargo-lock`), that direct
-/// non-directory child of `target` is unlinked last — only after every other
-/// file and subdirectory inside `target` has been removed — so an advisory
-/// `flock` held on that inode continues to block concurrent builds across the
-/// entire recursive deletion.
-pub fn safe_rmtree_under_defer_root_file(
-    anchor_root: &AbsPath,
-    target: &NonRootAbsPath,
-    defer_root_file: Option<&EntryName>,
-) -> Result<(), RmtreeError> {
-    check_not_forbidden_delete(target)?;
-
-    let parent_abs = target.parent();
-    let rel_parent = parent_abs
-        .as_path()
-        .strip_prefix(anchor_root.as_path())
-        .map_err(|_| {
-            RmtreeError::UnsafePath(format!(
-                "refusing to rmtree {} outside anchor {}",
-                target.display(),
-                anchor_root.display()
-            ))
-        })?;
-    let top_parent_fd = open_dir_nofollow_from(anchor_root, rel_parent).map_err(|err| {
-        if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
-            RmtreeError::UnsafePath(format!(
-                "refusing to traverse symlinked parent of {}",
-                target.display()
-            ))
-        } else {
-            RmtreeError::Io(err)
-        }
-    })?;
-
-    safe_rmtree_from_parent_fd(
-        top_parent_fd,
-        target.file_name(),
-        target,
-        RMDIR_BATCH_MAX,
-        defer_root_file,
-    )
 }
 
 /// Delete a real directory tree iteratively using `dirfd` and `O_NOFOLLOW`.
@@ -1061,15 +1256,6 @@ pub fn safe_rmtree_with_batch_max(
     root: &NonRootAbsPath,
     batch_max: usize,
 ) -> Result<(), RmtreeError> {
-    safe_rmtree_with_batch_max_and_defer(root, batch_max, None)
-}
-
-#[cfg(test)]
-pub fn safe_rmtree_with_batch_max_and_defer(
-    root: &NonRootAbsPath,
-    batch_max: usize,
-    defer_root_file: Option<&EntryName>,
-) -> Result<(), RmtreeError> {
     assert!(batch_max > 0, "batch_max must be positive");
     assert!(
         batch_max <= RMDIR_BATCH_MAX,
@@ -1079,20 +1265,13 @@ pub fn safe_rmtree_with_batch_max_and_defer(
     check_not_forbidden_delete(root)?;
     let parent_path = root.parent();
     let top_parent_fd = open_dir_path(&parent_path)?;
-    safe_rmtree_from_parent_fd(
-        top_parent_fd,
-        root.file_name(),
-        root,
-        batch_max,
-        defer_root_file,
-    )
+    safe_rmtree_from_parent_fd(top_parent_fd, root.file_name(), root, batch_max)
 }
 
 fn check_not_forbidden_delete(target: &NonRootAbsPath) -> Result<(), RmtreeError> {
     if target.as_abs().is_forbidden_delete_path() {
-        return Err(RmtreeError::UnsafePath(format!(
-            "refusing to rmtree system path: {}",
-            target.display()
+        return Err(RmtreeError::UnsafePath(UnsafeReason::SystemPath(
+            target.clone(),
         )));
     }
     let parent_path = target.parent();
@@ -1101,21 +1280,20 @@ fn check_not_forbidden_delete(target: &NonRootAbsPath) -> Result<(), RmtreeError
         if let Ok(resolved_abs) = AbsPath::from_absolute(&resolved_target)
             && resolved_abs.is_forbidden_delete_path()
         {
-            return Err(RmtreeError::UnsafePath(format!(
-                "refusing to rmtree resolved system path: {}",
-                resolved_abs.display()
+            return Err(RmtreeError::UnsafePath(UnsafeReason::ResolvedSystemPath(
+                resolved_abs,
             )));
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn safe_rmtree_from_parent_fd(
     top_parent_fd: OwnedFd,
     root_name: EntryName,
     display_root: &NonRootAbsPath,
     batch_max: usize,
-    defer_root_file: Option<&EntryName>,
 ) -> Result<(), RmtreeError> {
     let root_fd = open_subdir_nofollow(
         top_parent_fd.as_raw_fd(),
@@ -1130,7 +1308,6 @@ fn safe_rmtree_from_parent_fd(
         root_stat,
         display_root,
         batch_max,
-        defer_root_file,
     )
 }
 
@@ -1141,7 +1318,6 @@ fn safe_rmtree_opened_dir(
     root_stat: DirEntryStat,
     display_root: &NonRootAbsPath,
     batch_max: usize,
-    defer_root_file: Option<&EntryName>,
 ) -> Result<(), RmtreeError> {
     let root_device_id = root_stat.device_id;
 
@@ -1161,9 +1337,8 @@ fn safe_rmtree_opened_dir(
     while !stack.is_empty() {
         iterations_count = iterations_count.saturating_add(1);
         if iterations_count > iterations_max {
-            return Err(RmtreeError::UnsafePath(format!(
-                "safe_rmtree exceeded iteration limit on {}",
-                display_root.display()
+            return Err(RmtreeError::UnsafePath(UnsafeReason::IterationsExceeded(
+                display_root.clone(),
             )));
         }
         assert!(
@@ -1186,9 +1361,8 @@ fn safe_rmtree_opened_dir(
                 (frame.dir_fd.as_raw_fd(), frame.depth + 1)
             };
             if next_depth >= WALK_DEPTH_MAX {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "safe_rmtree exceeded max depth {WALK_DEPTH_MAX} inside {}",
-                    display_root.display()
+                return Err(RmtreeError::UnsafePath(UnsafeReason::DepthExceeded(
+                    display_root.clone(),
                 )));
             }
 
@@ -1203,8 +1377,8 @@ fn safe_rmtree_opened_dir(
             };
             let subdir_stat = fstat_fd(subdir_fd.as_raw_fd())?;
             if dev_to_u64(subdir_stat.st_dev) != root_device_id {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "refusing to cross mountpoint during rmtree: {subdir_name}"
+                return Err(RmtreeError::UnsafePath(UnsafeReason::MountpointCrossed(
+                    subdir_name,
                 )));
             }
 
@@ -1220,25 +1394,11 @@ fn safe_rmtree_opened_dir(
 
         // Read one bounded batch with a duplicated DIR* stream and close it
         // BEFORE unlinking entries (safe on both ext4 and APFS).
-        let (current_fd, current_depth) = {
-            let frame = stack.last().expect("stack is non-empty");
-            (frame.dir_fd.as_raw_fd(), frame.depth)
-        };
-        let active_defer = if current_depth == 0 {
-            defer_root_file
-        } else {
-            None
-        };
-        let batch = read_dir_batch(current_fd, root_device_id, batch_max, active_defer)?;
+        let current_fd = stack.last().expect("stack is non-empty").dir_fd.as_raw_fd();
+        let batch = read_dir_batch(current_fd, root_device_id, batch_max)?;
 
         for file_name in &batch.files {
-            entries_processed_count = entries_processed_count.saturating_add(1);
-            if entries_processed_count > TREE_WALK_ENTRIES_MAX {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "safe_rmtree exceeded {TREE_WALK_ENTRIES_MAX} entries limit on {}",
-                    display_root.display()
-                )));
-            }
+            count_rmtree_entry(&mut entries_processed_count, display_root)?;
             unlinkat_entry(current_fd, file_name, 0)?;
         }
 
@@ -1249,45 +1409,20 @@ fn safe_rmtree_opened_dir(
         }
 
         if batch.files.is_empty() {
-            if batch.saw_deferred_file
-                && let Some(deferred_name) = active_defer
-            {
-                entries_processed_count = entries_processed_count.saturating_add(1);
-                if entries_processed_count > TREE_WALK_ENTRIES_MAX {
-                    return Err(RmtreeError::UnsafePath(format!(
-                        "safe_rmtree exceeded {TREE_WALK_ENTRIES_MAX} entries limit on {}",
-                        display_root.display()
-                    )));
-                }
-                unlinkat_entry(current_fd, deferred_name, 0)?;
-            }
-
             let popped = stack.pop().expect("stack is non-empty");
             // Close the directory fd explicitly before rmdir on its parent.
             drop(popped.dir_fd);
 
-            entries_processed_count = entries_processed_count.saturating_add(1);
-            if entries_processed_count > TREE_WALK_ENTRIES_MAX {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "safe_rmtree exceeded {TREE_WALK_ENTRIES_MAX} entries limit on {}",
-                    display_root.display()
-                )));
-            }
+            count_rmtree_entry(&mut entries_processed_count, display_root)?;
             if stack.is_empty() {
                 // Re-verify `(st_dev, st_ino)` on the top-level directory name before `rmdir`
                 // so a concurrent rename swap cannot remove an uninspected replacement directory.
-                match fstatat_nofollow(top_parent_fd.as_raw_fd(), &popped.name) {
-                    Ok(cur_stat) => {
-                        let cur_entry = stat_to_entry_stat(&cur_stat);
-                        if !cur_entry.is_dir
-                            || cur_entry.device_id != root_stat.device_id
-                            || cur_entry.ino != root_stat.ino
-                        {
-                            return Err(RmtreeError::UnsafePath(format!(
-                                "directory entry changed before rmdir: {}",
-                                display_root.display()
-                            )));
-                        }
+                match entry_is_pinned_dir(top_parent_fd.as_raw_fd(), &popped.name, root_stat) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(RmtreeError::UnsafePath(
+                            UnsafeReason::RootChangedBeforeRmdir(display_root.clone()),
+                        ));
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(err) => return Err(RmtreeError::Io(err)),
@@ -1304,6 +1439,70 @@ fn safe_rmtree_opened_dir(
         }
     }
 
+    Ok(())
+}
+
+fn count_rmtree_entry(
+    entries_processed_count: &mut usize,
+    display_root: &NonRootAbsPath,
+) -> Result<(), RmtreeError> {
+    *entries_processed_count = entries_processed_count.saturating_add(1);
+    if *entries_processed_count > TREE_WALK_ENTRIES_MAX {
+        return Err(RmtreeError::UnsafePath(UnsafeReason::EntriesExceeded(
+            display_root.clone(),
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `name` under `parent_fd` is still the directory pinned as `pinned`
+/// (same `st_dev` and `st_ino`, not followed if it is a symlink).
+fn entry_is_pinned_dir(
+    parent_fd: RawFd,
+    name: &EntryName,
+    pinned: DirEntryStat,
+) -> io::Result<bool> {
+    let current = stat_to_entry_stat(&fstatat_nofollow(parent_fd, name)?);
+    Ok(current.is_dir && current.device_id == pinned.device_id && current.ino == pinned.ino)
+}
+
+/// Rename `from` to `to` inside `dir_fd`, failing with `EEXIST` instead of replacing `to`.
+#[cfg(target_os = "macos")]
+fn rename_noreplace_at(dir_fd: RawFd, from: &EntryName, to: &EntryName) -> io::Result<()> {
+    assert!(dir_fd >= 0);
+    // SAFETY: `dir_fd` is open and both names are validated NUL-terminated components.
+    let rc = unsafe {
+        libc::renameatx_np(
+            dir_fd,
+            from.as_cstr().as_ptr(),
+            dir_fd,
+            to.as_cstr().as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Rename `from` to `to` inside `dir_fd`, failing with `EEXIST` instead of replacing `to`.
+#[cfg(not(target_os = "macos"))]
+fn rename_noreplace_at(dir_fd: RawFd, from: &EntryName, to: &EntryName) -> io::Result<()> {
+    assert!(dir_fd >= 0);
+    // SAFETY: `dir_fd` is open and both names are validated NUL-terminated components.
+    let rc = unsafe {
+        libc::renameat2(
+            dir_fd,
+            from.as_cstr().as_ptr(),
+            dir_fd,
+            to.as_cstr().as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -1476,14 +1675,12 @@ impl Drop for DirStream {
 struct DirBatch {
     files: Vec<EntryName>,
     subdirs: Vec<EntryName>,
-    saw_deferred_file: bool,
 }
 
 fn read_dir_batch(
     dir_fd: RawFd,
     root_device_id: u64,
     batch_max: usize,
-    defer_file: Option<&EntryName>,
 ) -> Result<DirBatch, RmtreeError> {
     assert!(dir_fd >= 0);
     assert!(batch_max > 0);
@@ -1516,9 +1713,8 @@ fn read_dir_batch(
 
     let mut batch_files = Vec::new();
     let mut batch_subdirs = Vec::new();
-    let mut saw_deferred_file = false;
 
-    // Bounded loop: handles `.`, `..`, deferred entry, and concurrent ENOENT races while capping work.
+    // Bounded loop: handles `.`, `..`, and concurrent ENOENT races while capping work.
     for _ in 0..TREE_WALK_ENTRIES_MAX {
         if batch_files.len().saturating_add(batch_subdirs.len()) >= batch_max {
             break;
@@ -1550,13 +1746,11 @@ fn read_dir_batch(
 
         if (child_stat.st_mode & libc::S_IFMT) == libc::S_IFDIR {
             if dev_to_u64(child_stat.st_dev) != root_device_id {
-                return Err(RmtreeError::UnsafePath(format!(
-                    "refusing to cross mountpoint during rmtree: {entry_name}"
+                return Err(RmtreeError::UnsafePath(UnsafeReason::MountpointCrossed(
+                    entry_name,
                 )));
             }
             batch_subdirs.push(entry_name);
-        } else if defer_file.is_some_and(|deferred| deferred == &entry_name) {
-            saw_deferred_file = true;
         } else {
             batch_files.push(entry_name);
         }
@@ -1567,7 +1761,6 @@ fn read_dir_batch(
     Ok(DirBatch {
         files: batch_files,
         subdirs: batch_subdirs,
-        saw_deferred_file,
     })
 }
 
@@ -1634,10 +1827,9 @@ fn open_subdir_nofollow(
             || raw_errno == Some(libc::ENOTDIR)
             || raw_errno == Some(libc::EMLINK)
         {
-            return Err(RmtreeError::UnsafePath(format!(
-                "refusing to rmtree non-directory or symlink: {}",
-                display_path.display()
-            )));
+            return Err(RmtreeError::UnsafePath(
+                UnsafeReason::NotDirectoryOrSymlink(display_path.to_path_buf()),
+            ));
         }
         return Err(RmtreeError::Io(err));
     }
