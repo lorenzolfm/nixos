@@ -53,7 +53,10 @@ in
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectControlGroups = true;
-        RestrictNamespaces = true;
+        # Root `nix-collect-garbage` opens the store directly and must
+        # unshare(CLONE_NEWNS) to remount the read-only /nix/store writable;
+        # denying mount namespaces makes the GC step fail outright.
+        RestrictNamespaces = "mnt";
         LockPersonality = true;
         SystemCallArchitectures = "native";
       };
