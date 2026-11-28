@@ -1633,9 +1633,11 @@ fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
     fs::write(&other_top_file, "tag").expect("write CACHEDIR.TAG");
     let lock_name = EntryName::try_from_bytes(b".cargo-lock").expect("valid entry name");
 
+    // Match the depth-limit message so the assertions below test the abort they describe,
+    // not some other `UnsafePath` refusal (forbidden path, mountpoint, entry limit).
     assert!(matches!(
         safe_rmtree_with_batch_max_and_defer(&defer_dir, RMDIR_BATCH_MAX, Some(&lock_name)),
-        Err(RmtreeError::UnsafePath(_))
+        Err(RmtreeError::UnsafePath(message)) if message.contains("exceeded max depth")
     ));
     assert!(
         cargo_lock.exists(),
