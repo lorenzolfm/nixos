@@ -18,7 +18,7 @@ use crate::cleanup::{
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
     AGE_DAYS_MAX, CACHEDIR_TAG_SIGNATURE_BYTES, CLI_ARGS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
-    NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
+    NANOS_PER_SECOND, RMDIR_BATCH_MAX, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
     TARGET_MTIME_DEPTH_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
 };
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
@@ -1613,9 +1613,11 @@ fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
         TreeFreshness::Unreadable(_)
     ));
 
-    // 2. Deferred `.cargo-lock` must remain linked on disk until all subdirectories finish deleting
-    //    (even with `batch_max = 1`). When a nested subdir aborts deletion (max depth exceeded),
-    //    other top-level files are removed while `.cargo-lock` is still present.
+    // 2. Deferred `.cargo-lock` must remain linked on disk until all subdirectories finish deleting.
+    //    When a nested subdir aborts deletion (max depth exceeded), other top-level files read in
+    //    the same batch are removed while `.cargo-lock` is still present. Use a full batch so the
+    //    assertion does not depend on `readdir` order (APFS may list `d0` before `CACHEDIR.TAG`,
+    //    and with `batch_max = 1` the walk would descend and abort before reaching the file).
     let defer_dir = fx
         .root
         .join_relative(Path::new("defer-abort"))
@@ -1632,7 +1634,7 @@ fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
     let lock_name = EntryName::try_from_bytes(b".cargo-lock").expect("valid entry name");
 
     assert!(matches!(
-        safe_rmtree_with_batch_max_and_defer(&defer_dir, 1, Some(&lock_name)),
+        safe_rmtree_with_batch_max_and_defer(&defer_dir, RMDIR_BATCH_MAX, Some(&lock_name)),
         Err(RmtreeError::UnsafePath(_))
     ));
     assert!(
