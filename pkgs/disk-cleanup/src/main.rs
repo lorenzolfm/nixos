@@ -156,6 +156,14 @@ fn run_user_phase_entrypoint(
     args: &UserPhaseWorkerArgs,
     deadline: Instant,
 ) -> i32 {
+    if privilege.drop_target().is_some() {
+        log(&format!(
+            "error: --_user-phase must not run as root targeting non-root user {:?}",
+            privilege.target_name().as_str()
+        ));
+        return 2;
+    }
+
     let config = UserPhaseConfig {
         projects_dir: &args.projects_dir,
         result_age: args.result_age,

@@ -313,7 +313,8 @@ pub fn probe_cargo_target_lock(target_dir: &NonRootAbsPath) -> CargoLockProbe {
     probe
 }
 
-/// Find the most recent mtime inside a Cargo `target/` directory (fails closed).
+/// Find the most recent mtime inside a Cargo `target/` directory using `dirfd`-anchored
+/// `O_DIRECTORY | O_NOFOLLOW` traversal (fails closed).
 ///
 /// Skips recursing into `deps/` and `examples/` while still stat-ing those
 /// directories themselves. Distinguishes recent modifications from unreadable
@@ -329,64 +330,101 @@ pub fn latest_target_mtime_ns(
         "depth_max exceeds WALK_DEPTH_MAX"
     );
 
-    let root_meta = match fs::symlink_metadata(target_dir.as_path()) {
-        Ok(meta) => meta,
+    let parent_abs = target_dir.parent();
+    let root_name = target_dir.file_name();
+    let (root_dir, root_stat) = match sys::open_dir_entry_nofollow(&parent_abs, &root_name) {
+        Ok(opened) => opened,
         Err(err) => return TreeFreshness::Unreadable(err),
     };
-    let mut newest_ns = metadata_mtime_ns(&root_meta);
+    let mut newest_ns = root_stat.mtime_ns;
     if newest_ns > cutoff_ns {
         return TreeFreshness::Recent;
     }
 
+    let root_device_id = root_stat.device_id;
     let mut entries_visited_count: usize = 0;
-    let mut stack: Vec<(PathBuf, usize)> = Vec::with_capacity(depth_max);
-    stack.push((target_dir.as_path().to_path_buf(), 0));
+    let mut iterations_count: usize = 0;
+    let iterations_max = TREE_WALK_ENTRIES_MAX.saturating_mul(2).saturating_add(1024);
 
-    let mut dirs_popped_count: usize = 0;
-    while let Some((current, depth)) = stack.pop() {
-        dirs_popped_count = dirs_popped_count.saturating_add(1);
-        if dirs_popped_count > TREE_WALK_ENTRIES_MAX {
+    let mut stack: Vec<(sys::OpenDir, usize)> = Vec::with_capacity(depth_max);
+    stack.push((root_dir, 0));
+
+    while !stack.is_empty() {
+        iterations_count = iterations_count.saturating_add(1);
+        if iterations_count > iterations_max {
             return TreeFreshness::LimitExceeded;
         }
-        if depth >= depth_max {
-            continue;
-        }
-        // Fail closed on unreadable subdirectory inside `target/`.
-        let read_dir = match fs::read_dir(&current) {
-            Ok(iter) => iter,
-            Err(err) => return TreeFreshness::Unreadable(err),
-        };
-        for entry_result in read_dir {
-            entries_visited_count = entries_visited_count.saturating_add(1);
-            if entries_visited_count > TREE_WALK_ENTRIES_MAX {
-                return TreeFreshness::LimitExceeded;
-            }
-            // Fail closed: disappearing/unreadable child could belong to an active build.
-            let entry = match entry_result {
-                Ok(val) => val,
-                Err(err) => return TreeFreshness::Unreadable(err),
-            };
-            let entry_path = entry.path();
-            let entry_meta = match fs::symlink_metadata(&entry_path) {
-                Ok(meta) => meta,
-                Err(err) => return TreeFreshness::Unreadable(err),
-            };
-            let entry_mtime_ns = metadata_mtime_ns(&entry_meta);
+        assert!(
+            stack.len() <= depth_max,
+            "latest_target_mtime_ns stack exceeded depth_max"
+        );
 
-            if entry_mtime_ns > cutoff_ns {
-                return TreeFreshness::Recent;
+        let next_step = {
+            let (current_dir, depth) = stack.last_mut().expect("stack is non-empty");
+            (current_dir.next_entry(), *depth)
+        };
+
+        let (entry_name, depth) = match next_step {
+            (Ok(Some(name)), depth) => (name, depth),
+            (Ok(None), _) => {
+                stack.pop();
+                continue;
             }
-            if entry_mtime_ns > newest_ns {
-                newest_ns = entry_mtime_ns;
+            (Err(err), _) => return TreeFreshness::Unreadable(err),
+        };
+
+        entries_visited_count = entries_visited_count.saturating_add(1);
+        if entries_visited_count > TREE_WALK_ENTRIES_MAX {
+            return TreeFreshness::LimitExceeded;
+        }
+
+        // Fail closed: disappearing/unreadable child could belong to an active build.
+        let entry_stat = {
+            let (current_dir, _) = stack.last().expect("stack is non-empty");
+            match current_dir.fstatat_nofollow(&entry_name) {
+                Ok(stat) => stat,
+                Err(err) => return TreeFreshness::Unreadable(err),
             }
-            if entry_meta.file_type().is_dir() {
-                let is_skipped_child = entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| TARGET_SKIP_MTIME_CHILDREN.contains(&name));
-                if !is_skipped_child && depth + 1 < depth_max {
-                    stack.push((entry_path, depth + 1));
+        };
+        if entry_stat.mtime_ns > cutoff_ns {
+            return TreeFreshness::Recent;
+        }
+        if entry_stat.mtime_ns > newest_ns {
+            newest_ns = entry_stat.mtime_ns;
+        }
+
+        if entry_stat.is_dir {
+            let is_skipped_child = entry_name
+                .to_str()
+                .is_some_and(|name| TARGET_SKIP_MTIME_CHILDREN.contains(&name));
+            if !is_skipped_child && depth + 1 < depth_max {
+                if entry_stat.device_id != root_device_id {
+                    return TreeFreshness::Unreadable(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to cross mountpoint during target inspect: {entry_name}"),
+                    ));
                 }
+                let opened_sub = {
+                    let (current_dir, _) = stack.last().expect("stack is non-empty");
+                    current_dir.open_subdir_nofollow(&entry_name)
+                };
+                let (subdir, opened_stat) = match opened_sub {
+                    Ok(pair) => pair,
+                    Err(err) => return TreeFreshness::Unreadable(err),
+                };
+                if opened_stat.device_id != root_device_id {
+                    return TreeFreshness::Unreadable(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to cross mountpoint during target inspect: {entry_name}"),
+                    ));
+                }
+                if opened_stat.mtime_ns > cutoff_ns {
+                    return TreeFreshness::Recent;
+                }
+                if opened_stat.mtime_ns > newest_ns {
+                    newest_ns = opened_stat.mtime_ns;
+                }
+                stack.push((subdir, depth + 1));
             }
         }
     }
@@ -407,6 +445,16 @@ pub fn inspect_tmp_tree(root: &NonRootAbsPath, cutoff_ns: i128) -> TreeFreshness
         Ok(opened) => opened,
         Err(err) => return TreeFreshness::Unreadable(err),
     };
+    inspect_open_tmp_tree(root_dir, root_stat, cutoff_ns)
+}
+
+/// Inspect an already-opened `O_DIRECTORY | O_NOFOLLOW` directory stream without
+/// re-opening the root by pathname.
+pub fn inspect_open_tmp_tree(
+    root_dir: sys::OpenDir,
+    root_stat: sys::DirEntryStat,
+    cutoff_ns: i128,
+) -> TreeFreshness<TmpTreeSummary> {
     let mut newest_ns = root_stat.mtime_ns;
     if newest_ns > cutoff_ns {
         return TreeFreshness::Recent;
@@ -770,7 +818,7 @@ pub fn scan_stale_nix_tmp_dirs(
             continue;
         }
 
-        if let Some(pid) = parse_nix_develop_pid(&entry_name)
+        if let Some(pid) = parse_nix_tmp_pid(&entry_name)
             && sys::is_pid_alive(pid)
         {
             result.dirs_skipped_active_count += 1;
@@ -859,10 +907,12 @@ pub fn is_nix_tmp_dir_name(name: &EntryName) -> bool {
         .any(|prefix| text.starts_with(prefix))
 }
 
-/// Extract non-zero PID from `nix-develop-<pid>-...` directory names.
-pub fn parse_nix_develop_pid(name: &EntryName) -> Option<NonZeroU32> {
+/// Extract non-zero PID from `nix-develop-<pid>-...` and `nix-shell-<pid>-...` directory names.
+pub fn parse_nix_tmp_pid(name: &EntryName) -> Option<NonZeroU32> {
     let text = name.to_str()?;
-    let rest = text.strip_prefix("nix-develop-")?;
+    let rest = text
+        .strip_prefix("nix-develop-")
+        .or_else(|| text.strip_prefix("nix-shell-"))?;
     let dash_index = rest.find('-')?;
     let digits = rest.get(..dash_index)?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {

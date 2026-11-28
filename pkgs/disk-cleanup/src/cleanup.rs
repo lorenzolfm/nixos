@@ -2,7 +2,6 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
@@ -19,14 +18,16 @@ use crate::process::{
     StdoutConfig,
 };
 use crate::scan::{
-    DiskUsage, ProjectScanConfig, ProjectScanResult, TreeFreshness, inspect_tmp_tree,
-    is_cargo_target_dir, latest_target_mtime_ns, parse_nix_develop_pid, probe_cargo_target_lock,
+    DiskUsage, ProjectScanConfig, ProjectScanResult, TreeFreshness, inspect_open_tmp_tree,
+    is_cargo_target_dir, latest_target_mtime_ns, parse_nix_tmp_pid, probe_cargo_target_lock,
     scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
 };
-use crate::sys::{self, CargoLockProbe, ExecutionPrivilege, UnlinkStaleLinkOutcome};
+use crate::sys::{
+    self, CargoLockProbe, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
+};
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, NixGcAgeDays, NonRootAbsPath, RemovedBatch,
-    SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, EntryName, NixGcAgeDays, NonRootAbsPath,
+    RemovedBatch, SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -580,7 +581,8 @@ pub fn apply_user_cleanup(
                 ));
             }
             Ok(
-                UnlinkStaleLinkOutcome::SkippedNotSymlink
+                UnlinkStaleLinkOutcome::SkippedGone
+                | UnlinkStaleLinkOutcome::SkippedNotSymlink
                 | UnlinkStaleLinkOutcome::SkippedNonNixTarget,
             ) => {}
             Err(err) => {
@@ -652,7 +654,14 @@ pub fn apply_user_cleanup(
 
         let age = format_age(cutoffs.now_ns().age_since(refreshed_mtime_ns));
         let size_text = format_bytes(candidate.size_bytes);
-        match sys::safe_rmtree_under(projects_dir.as_abs(), &candidate.path) {
+        let cargo_lock_name =
+            EntryName::try_from_bytes(b".cargo-lock").expect(".cargo-lock is a valid EntryName");
+        let defer_root_file = _held_cargo_lock.as_ref().map(|_| &cargo_lock_name);
+        match sys::safe_rmtree_under_defer_root_file(
+            projects_dir.as_abs(),
+            &candidate.path,
+            defer_root_file,
+        ) {
             Ok(()) => {
                 log(&format!(
                     "removed Rust target/: {} ({size_text}, idle {age})",
@@ -750,7 +759,14 @@ pub fn clean_nix_tmp_dirs(
         errors: scan.errors,
     };
 
-    remove_stale_tmp_dirs(tmp_dir, &scan.stale_dirs, mode, cutoff_ns, &mut stats);
+    remove_stale_tmp_dirs(
+        tmp_dir,
+        &scan.stale_dirs,
+        mode,
+        cutoff_ns,
+        owner_filter_uid,
+        &mut stats,
+    );
 
     if let RemovedBatch::Some { count, freed_bytes } = stats.dirs_removed {
         let verb = match mode {
@@ -773,6 +789,7 @@ pub fn remove_stale_tmp_dirs(
     stale_dirs: &[(NonRootAbsPath, u64)],
     mode: CleanupMode,
     cutoff_ns: i128,
+    owner_filter_uid: Option<u32>,
     stats: &mut TmpCleanupStats,
 ) {
     assert!(stale_dirs.len() <= CANDIDATES_MAX);
@@ -784,42 +801,69 @@ pub fn remove_stale_tmp_dirs(
     }
 
     for (entry_path, size_bytes) in stale_dirs {
-        // Re-verify PID liveness and recency for real directories right before deletion
-        // (closes POCPOU gap); symlink swaps still hit `safe_rmtree_under` so they are logged as errors.
-        if let Ok(meta) = fs::symlink_metadata(entry_path.as_path())
-            && meta.file_type().is_dir()
-        {
-            let entry_name = entry_path.file_name();
-            if parse_nix_develop_pid(&entry_name).is_some_and(sys::is_pid_alive) {
-                stats.dirs_skipped_active_count += 1;
+        let entry_name = entry_path.file_name();
+        if parse_nix_tmp_pid(&entry_name).is_some_and(sys::is_pid_alive) {
+            stats.dirs_skipped_active_count += 1;
+            continue;
+        }
+
+        // Pin the candidate directory via `O_DIRECTORY | O_NOFOLLOW`, verify ownership
+        // and recency on that exact `dirfd`, then delete the same pinned inode without
+        // re-opening by pathname (closes TOCTOU swap/re-check bypass gaps).
+        let opened = match OpenedRmtreeDir::open_under(tmp_root.as_abs(), entry_path) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => continue,
+            Err(err) => {
+                stats
+                    .errors
+                    .push_truncated(format!("rmtree {}: {err}", entry_path.display()));
                 continue;
             }
-            match inspect_tmp_tree(entry_path, cutoff_ns) {
-                TreeFreshness::Stale(_) => {}
-                TreeFreshness::Recent => {
-                    stats.dirs_skipped_recent_count += 1;
-                    continue;
-                }
-                TreeFreshness::Unreadable(err) => {
-                    stats.dirs_skipped_unreadable_count += 1;
-                    log(&format!(
-                        "warning: skipped {} (unreadable during re-check): {err}",
-                        entry_path.display()
-                    ));
-                    continue;
-                }
-                TreeFreshness::LimitExceeded => {
-                    stats.dirs_skipped_unreadable_count += 1;
-                    log(&format!(
-                        "warning: skipped {} (walk limit exceeded during re-check)",
-                        entry_path.display()
-                    ));
-                    continue;
-                }
+        };
+
+        let root_stat = opened.stat();
+        if let Some(required_uid) = owner_filter_uid
+            && root_stat.uid != required_uid
+        {
+            continue;
+        }
+
+        let inspect_stream = match opened.dup_open_dir() {
+            Ok(stream) => stream,
+            Err(err) => {
+                stats.dirs_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped {} (unreadable during re-check): {err}",
+                    entry_path.display()
+                ));
+                continue;
+            }
+        };
+        match inspect_open_tmp_tree(inspect_stream, root_stat, cutoff_ns) {
+            TreeFreshness::Stale(_) => {}
+            TreeFreshness::Recent => {
+                stats.dirs_skipped_recent_count += 1;
+                continue;
+            }
+            TreeFreshness::Unreadable(err) => {
+                stats.dirs_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped {} (unreadable during re-check): {err}",
+                    entry_path.display()
+                ));
+                continue;
+            }
+            TreeFreshness::LimitExceeded => {
+                stats.dirs_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped {} (walk limit exceeded during re-check)",
+                    entry_path.display()
+                ));
+                continue;
             }
         }
 
-        match sys::safe_rmtree_under(tmp_root.as_abs(), entry_path) {
+        match opened.remove_all() {
             Ok(()) => {
                 stats.dirs_removed.record(*size_bytes);
             }
@@ -1228,10 +1272,9 @@ pub fn try_parse_size_to_bytes(value: f64, unit: &str) -> Option<u64> {
 /// Rejects inconsistent lines where `0` store paths claim `> 0` freed bytes.
 /// Uses a zero-allocation 7-token stack sliding window on the per-line hot path.
 pub fn parse_nix_gc_freed_line(line: &str) -> Option<RemovedBatch> {
-    assert!(
-        line.len() <= SUBPROCESS_LINE_BYTES_MAX,
-        "line exceeded SUBPROCESS_LINE_BYTES_MAX"
-    );
+    if line.len() > SUBPROCESS_LINE_BYTES_MAX {
+        return None;
+    }
 
     let mut window: [&str; 7] = [""; 7];
     let mut filled: usize = 0;

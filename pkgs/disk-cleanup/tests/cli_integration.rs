@@ -153,7 +153,9 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
 
     // Fake nix-env (no-op so real user profiles are never touched),
     // fake nix-collect-garbage reporting 42 paths & 2.0 GiB freed,
-    // and fake notify-send returning non-zero with diagnostic stderr.
+    // and fake platform notifiers returning non-zero with diagnostic stderr
+    // (stubbing `terminal-notifier` prevents unsandboxed macOS tests from
+    // falling back to `/usr/bin/osascript`).
     write_executable(&fake_bin.join("nix-env"), "#!/bin/sh\nexit 0\n");
     write_executable(
         &fake_bin.join("nix-collect-garbage"),
@@ -162,6 +164,10 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
     write_executable(
         &fake_bin.join("notify-send"),
         "#!/bin/sh\necho 'dbus connection refused' >&2\nexit 1\n",
+    );
+    write_executable(
+        &fake_bin.join("terminal-notifier"),
+        "#!/bin/sh\necho 'notification center unavailable' >&2\nexit 1\n",
     );
 
     let output = Command::new(bin)
@@ -195,6 +201,11 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
         assert!(
             stderr.contains("dbus connection refused"),
             "expected notify-send failure warning in stderr:\n{stderr}"
+        );
+    } else if cfg!(target_os = "macos") {
+        assert!(
+            stderr.contains("notification center unavailable"),
+            "expected terminal-notifier failure warning in stderr:\n{stderr}"
         );
     }
 }

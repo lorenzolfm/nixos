@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::io;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -519,25 +519,28 @@ pub fn finite_non_negative_seconds_to_ns(seconds: f64) -> u128 {
     whole_u128 * NANOS_PER_SECOND_U128 + frac_ns
 }
 
-/// Nix generation retention window in whole days, bounded by `[0, AGE_DAYS_MAX]`.
+/// Nix generation retention window in whole days, bounded by `[1, AGE_DAYS_MAX]`.
+///
+/// Nix's `--delete-generations` and `--delete-older-than` reject `0d`, so zero is unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct NixGcAgeDays(u32);
+pub struct NixGcAgeDays(NonZeroU32);
 
 impl NixGcAgeDays {
-    pub const DEFAULT: Self = Self(14);
+    pub const DEFAULT: Self = Self(NonZeroU32::new(14).expect("14 > 0"));
 
     pub fn try_from_i64(value: i64) -> Result<Self, String> {
         u32::try_from(value)
             .ok()
-            .filter(|v| *v <= AGE_DAYS_MAX)
+            .filter(|v| (1..=AGE_DAYS_MAX).contains(v))
+            .and_then(NonZeroU32::new)
             .map(Self)
-            .ok_or_else(|| format!("--nix-gc-age-days must be an integer in [0, {AGE_DAYS_MAX}]"))
+            .ok_or_else(|| format!("--nix-gc-age-days must be an integer in [1, {AGE_DAYS_MAX}]"))
     }
 }
 
 impl fmt::Display for NixGcAgeDays {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
+        self.0.get().fmt(formatter)
     }
 }
 

@@ -15,10 +15,11 @@ use crate::cleanup::{
     decide_trigger, format_age, format_bytes, parse_nix_gc_freed_line, remove_stale_tmp_dirs,
     run_user_phase_in_process, try_parse_size_to_bytes,
 };
-use crate::cli::{CliCommand, ParseOutcome, parse_args_with_user_resolver};
+use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
     AGE_DAYS_MAX, CACHEDIR_TAG_SIGNATURE_BYTES, CLI_ARGS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
-    NANOS_PER_SECOND, SUBPROCESS_OUTPUT_BYTES_MAX, TARGET_MTIME_DEPTH_MAX, USER_GROUPS_MAX,
+    NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
+    TARGET_MTIME_DEPTH_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
 };
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
 use crate::process::{
@@ -27,12 +28,12 @@ use crate::process::{
 };
 use crate::scan::{
     DiskUsage, ProjectScanConfig, TreeFreshness, compute_disk_usage, default_lock_path,
-    inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns, parse_nix_develop_pid,
+    inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns, parse_nix_tmp_pid,
     probe_cargo_target_lock, scan_projects, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
-    self, AdvisoryLock, CargoLockProbe, FilesystemStat, NonRootPasswdEntry, RmtreeError,
-    safe_rmtree, safe_rmtree_with_batch_max,
+    self, AdvisoryLock, CargoLockProbe, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
+    RmtreeError, safe_rmtree, safe_rmtree_with_batch_max, safe_rmtree_with_batch_max_and_defer,
 };
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, EntryName, NixGcAgeDays,
@@ -429,12 +430,18 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
     set_mtime_ns(&active_build, old_mtime_ns);
     set_mtime_ns(&recent_file, fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND);
 
-    // 3. Old nix-develop dir belonging to our own live PID => MUST NOT remove.
+    // 3. Old nix-develop and nix-shell-<pid> dirs belonging to our own live PID => MUST NOT remove.
     let live_develop = tmp_dir
         .as_path()
         .join(format!("nix-develop-{}-999999", std::process::id()));
     fs::create_dir_all(&live_develop).expect("mkdir live_develop");
     set_mtime_ns(&live_develop, old_mtime_ns);
+
+    let live_shell = tmp_dir
+        .as_path()
+        .join(format!("nix-shell-{}-0", std::process::id()));
+    fs::create_dir_all(&live_shell).expect("mkdir live_shell");
+    set_mtime_ns(&live_shell, old_mtime_ns);
 
     // 4. Old non-nix dir => MUST NOT remove.
     let unrelated = tmp_dir.as_path().join("claude-other");
@@ -454,12 +461,13 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
         None,
     );
     assert_eq!(stats.dirs_removed.count(), 1);
-    assert_eq!(stats.dirs_skipped_active_count, 1);
+    assert_eq!(stats.dirs_skipped_active_count, 2);
     assert_eq!(stats.dirs_skipped_recent_count, 1);
     assert_eq!(stats.dirs_skipped_unreadable_count, 0);
     assert!(!stale_shell.exists());
     assert!(active_build.exists());
     assert!(live_develop.exists());
+    assert!(live_shell.exists());
     assert!(unrelated.exists());
     assert!(
         fs::symlink_metadata(&symlink_entry)
@@ -469,21 +477,23 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
     );
 
     assert_eq!(
-        parse_nix_develop_pid(&EntryName::try_from_bytes(b"nix-develop-12345-abc").expect("name")),
+        parse_nix_tmp_pid(&EntryName::try_from_bytes(b"nix-develop-12345-abc").expect("name")),
         NonZeroU32::new(12345)
     );
     assert_eq!(
-        parse_nix_develop_pid(&EntryName::try_from_bytes(b"nix-develop-0-abc").expect("name")),
+        parse_nix_tmp_pid(&EntryName::try_from_bytes(b"nix-shell-12345-0").expect("name")),
+        NonZeroU32::new(12345)
+    );
+    assert_eq!(
+        parse_nix_tmp_pid(&EntryName::try_from_bytes(b"nix-develop-0-abc").expect("name")),
         None
     );
     assert_eq!(
-        parse_nix_develop_pid(
-            &EntryName::try_from_bytes(b"nix-develop-notapid-abc").expect("name")
-        ),
+        parse_nix_tmp_pid(&EntryName::try_from_bytes(b"nix-develop-notapid-abc").expect("name")),
         None
     );
     assert_eq!(
-        parse_nix_develop_pid(&EntryName::try_from_bytes(b"nix-shell.123").expect("name")),
+        parse_nix_tmp_pid(&EntryName::try_from_bytes(b"nix-shell.123").expect("name")),
         None
     );
 }
@@ -653,6 +663,7 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
         &[(first_swapped.clone(), 4096), (second_real.clone(), 4096)],
         CleanupMode::Apply,
         fx.now_ns.as_i128() + NANOS_PER_SECOND,
+        None,
         &mut stats,
     );
 
@@ -678,6 +689,7 @@ fn parse_args_rejects_invalid_bounds_cross_role_flags_and_system_roots() {
         vec!["--user", "tester", "--result-age-days", "inf"],
         vec!["--user", "tester", "--tmp-age-hours", "-inf"],
         vec!["--user", "tester", "--tmp-age-hours", "-1"],
+        vec!["--user", "tester", "--nix-gc-age-days", "0"],
         vec!["--user", "tester", "--nix-gc-age-days", &max_days_plus_one],
         vec!["--user", "tester", "--threshold", "0"],
         vec!["--user", "tester", "--threshold", "101"],
@@ -995,6 +1007,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         &tmp_scan.stale_dirs,
         CleanupMode::Apply,
         tmp_cutoff_ns,
+        None,
         &mut tmp_stats,
     );
     assert_eq!(tmp_stats.dirs_removed, RemovedBatch::None);
@@ -1366,6 +1379,8 @@ fn validated_domain_types_reject_illegal_constructions() {
     assert!(ThresholdPercent::try_from_i64(101).is_err());
     assert!(DiskPercent::try_new(101).is_err());
     assert!(NixGcAgeDays::try_from_i64(-1).is_err());
+    assert!(NixGcAgeDays::try_from_i64(0).is_err());
+    assert!(NixGcAgeDays::try_from_i64(1).is_ok());
     assert!(TimestampNs::try_new(0).is_err());
     assert!(RemovedBatch::from_parts(0, 1).is_err());
     assert!(EntryName::try_from_bytes(b".").is_err());
@@ -1545,4 +1560,251 @@ fn fifos_non_regular_locks_readonly_lockfile_and_dirfd_tmp_inspection() {
         inspect_tmp_tree(&stale_dir, cutoff_ns),
         TreeFreshness::Stale(_)
     ));
+}
+
+#[test]
+fn deep_cargo_layout_recency_deferred_cargo_lock_and_vanished_entries() {
+    let fx = TestFixture::new("deep-cargo-defer-vanish");
+    let projects = fx.projects_dir();
+    let cutoff_ns = fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND;
+    let old_mtime_ns = fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND;
+    let recent_mtime_ns = fx.now_ns.as_i128() - 60 * NANOS_PER_SECOND;
+
+    // 1. Modern Cargo cross-target build-dir layout (`<triple>/release/build/<crate>/<hash>/fingerprint/invoked.timestamp`
+    //    at depth 7) must be detected as recent even when shallow directories remain old.
+    let deep_target = fx.make_cargo_project("repo-deep", 72.0, Some("CACHEDIR.TAG"), true);
+    let fingerprint_dir = deep_target
+        .as_path()
+        .join("x86_64-unknown-linux-gnu")
+        .join("release")
+        .join("build")
+        .join("demo_lib")
+        .join("abcdef0123456789")
+        .join("fingerprint");
+    fs::create_dir_all(&fingerprint_dir).expect("mkdir deep fingerprint");
+    let invoked_ts = fingerprint_dir.join("invoked.timestamp");
+    fs::write(&invoked_ts, "").expect("write invoked.timestamp");
+    set_tree_mtime_ns(deep_target.as_path(), old_mtime_ns);
+    set_mtime_ns(&invoked_ts, recent_mtime_ns);
+
+    assert!(matches!(
+        latest_target_mtime_ns(&deep_target, cutoff_ns, TARGET_MTIME_DEPTH_MAX),
+        TreeFreshness::Recent
+    ));
+    let scan = scan_projects(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            target_age: AgeDurationNs::DEFAULT_TARGET,
+        },
+    );
+    assert!(scan.target_candidates.is_empty());
+    assert_eq!(scan.targets_skipped_recent_count, 1);
+
+    // Symlink root passed to `latest_target_mtime_ns` must fail closed without following.
+    let link_target = fx
+        .root
+        .join_relative(Path::new("target-link"))
+        .expect("link_target");
+    symlink(deep_target.as_path(), link_target.as_path()).expect("symlink target-link");
+    assert!(matches!(
+        latest_target_mtime_ns(&link_target, cutoff_ns, TARGET_MTIME_DEPTH_MAX),
+        TreeFreshness::Unreadable(_)
+    ));
+
+    // 2. Deferred `.cargo-lock` must remain linked on disk until all subdirectories finish deleting
+    //    (even with `batch_max = 1`). When a nested subdir aborts deletion (max depth exceeded),
+    //    other top-level files are removed while `.cargo-lock` is still present.
+    let defer_dir = fx
+        .root
+        .join_relative(Path::new("defer-abort"))
+        .expect("defer-abort");
+    let mut deep_chain = defer_dir.as_path().to_path_buf();
+    for level in 0..=WALK_DEPTH_MAX {
+        deep_chain.push(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep_chain).expect("mkdir over-deep chain");
+    let cargo_lock = defer_dir.as_path().join(".cargo-lock");
+    let other_top_file = defer_dir.as_path().join("CACHEDIR.TAG");
+    fs::write(&cargo_lock, "").expect("write .cargo-lock");
+    fs::write(&other_top_file, "tag").expect("write CACHEDIR.TAG");
+    let lock_name = EntryName::try_from_bytes(b".cargo-lock").expect("valid entry name");
+
+    assert!(matches!(
+        safe_rmtree_with_batch_max_and_defer(&defer_dir, 1, Some(&lock_name)),
+        Err(RmtreeError::UnsafePath(_))
+    ));
+    assert!(
+        cargo_lock.exists(),
+        ".cargo-lock must stay linked while subdirectory deletion is in progress or fails"
+    );
+    assert!(
+        !other_top_file.exists(),
+        "non-deferred top-level files should still be unlinked normally"
+    );
+
+    // Normal deferred deletion with `batch_max = 1` removes subdirs and then `.cargo-lock` + root.
+    let defer_ok = fx
+        .root
+        .join_relative(Path::new("defer-ok"))
+        .expect("defer-ok");
+    fs::create_dir_all(defer_ok.as_path().join("debug").join("sub")).expect("mkdir defer-ok");
+    fs::write(defer_ok.as_path().join(".cargo-lock"), "").expect("write .cargo-lock");
+    fs::write(defer_ok.as_path().join("CACHEDIR.TAG"), "tag").expect("write CACHEDIR.TAG");
+    fs::write(
+        defer_ok.as_path().join("debug").join("sub").join("a.o"),
+        "obj",
+    )
+    .expect("write a.o");
+    safe_rmtree_with_batch_max_and_defer(&defer_ok, 1, Some(&lock_name))
+        .expect("deferred rmtree with batch_max=1 succeeds");
+    assert!(!defer_ok.as_path().exists());
+
+    // 3. Vanished `/tmp/nix-*` dir and vanished `result` symlink skip cleanly without errors,
+    //    and `owner_filter_uid` mismatch skips deletion cleanly.
+    let tmp_dir = fx
+        .root
+        .join_relative(Path::new("vanish-tmp"))
+        .expect("vanish-tmp");
+    fs::create_dir_all(tmp_dir.as_path()).expect("mkdir vanish-tmp");
+    let gone_dir = tmp_dir
+        .join_relative(Path::new("nix-shell.vanished"))
+        .expect("gone_dir");
+    let wrong_owner_dir = tmp_dir
+        .join_relative(Path::new("nix-shell.otherowner"))
+        .expect("wrong_owner_dir");
+    fs::create_dir_all(wrong_owner_dir.as_path()).expect("mkdir wrong_owner_dir");
+    set_mtime_ns(wrong_owner_dir.as_path(), old_mtime_ns);
+
+    let mut tmp_stats = TmpCleanupStats::default();
+    let other_uid = sys::effective_uid().wrapping_add(1);
+    remove_stale_tmp_dirs(
+        &tmp_dir,
+        &[(gone_dir, 4096), (wrong_owner_dir.clone(), 4096)],
+        CleanupMode::Apply,
+        cutoff_ns,
+        Some(other_uid),
+        &mut tmp_stats,
+    );
+    assert!(
+        tmp_stats.errors.is_empty(),
+        "vanished or non-matching-owner tmp dir must not record errors: {:?}",
+        tmp_stats.errors
+    );
+    assert_eq!(tmp_stats.dirs_removed, RemovedBatch::None);
+    assert!(wrong_owner_dir.as_path().exists());
+
+    let gone_link = projects
+        .as_abs()
+        .join_relative(Path::new("repo-deep/result"))
+        .expect("gone_link");
+    let gone_link_non_root = NonRootAbsPath::try_from_abs(gone_link).expect("non-root");
+    let fake_scan = crate::scan::ProjectScanResult {
+        stale_results: vec![(gone_link_non_root, old_mtime_ns)],
+        ..Default::default()
+    };
+    let user_stats = apply_user_cleanup(
+        &projects,
+        &fake_scan,
+        &[],
+        NixGcAgeDays::DEFAULT,
+        UserCleanupCutoffs::new(
+            fx.now_ns,
+            AgeDurationNs::DEFAULT_RESULT,
+            AgeDurationNs::DEFAULT_TARGET,
+        ),
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert!(user_stats.errors.is_empty());
+    assert_eq!(user_stats.result_links_removed_count, 0);
+}
+
+#[test]
+fn oversized_lossy_utf8_subprocess_line_never_panics_and_worker_rejects_root_drop() {
+    let fx = TestFixture::new("lossy-line");
+
+    // 1. `parse_nix_gc_freed_line` returns `None` instead of panicking on oversized input.
+    let oversized = "x".repeat(SUBPROCESS_LINE_BYTES_MAX + 16);
+    assert_eq!(parse_nix_gc_freed_line(&oversized), None);
+
+    // 2. Streaming a 64 KiB+ line containing a multi-byte UTF-8 char split across
+    //    `SUBPROCESS_LINE_BYTES_MAX` plus invalid UTF-8 bytes must stay `<= SUBPROCESS_LINE_BYTES_MAX`
+    //    and never panic when forwarded into `parse_nix_gc_freed_line`.
+    let mut payload = vec![b'a'; SUBPROCESS_LINE_BYTES_MAX - 1];
+    payload.extend_from_slice("…".as_bytes());
+    payload.extend_from_slice(&[0xff; 32]);
+    payload.push(b'\n');
+    payload.extend_from_slice(b"42 store paths deleted, 1.0 MiB freed\n");
+    let payload_file = fx.root.as_path().join("stream-payload.bin");
+    fs::write(&payload_file, &payload).expect("write stream payload");
+
+    let opts = CommandOptions {
+        program: OsString::from("/bin/sh"),
+        args: vec![
+            OsString::from("-c"),
+            OsString::from("cat \"$1\""),
+            OsString::from("_"),
+            payload_file.into_os_string(),
+        ],
+        timeout: Duration::from_secs(5),
+        env_override: None,
+        privilege_drop: None,
+        stream_lines_max: NonZeroU64::new(64).expect("64 > 0"),
+    };
+    let mut lines_seen: u64 = 0;
+    let mut parsed_gc = None;
+    let outcome = run_command_streaming(
+        &opts,
+        StdoutConfig::StreamOnly {
+            on_line: Some(|line: &str| {
+                lines_seen += 1;
+                assert!(line.len() <= SUBPROCESS_LINE_BYTES_MAX);
+                if let Some(batch) = parse_nix_gc_freed_line(line) {
+                    parsed_gc = Some(batch);
+                }
+            }),
+        },
+        StderrConfig::<fn(&str)>::Piped {
+            tail_bytes_max: 256,
+            on_line: None,
+        },
+    );
+    assert!(matches!(
+        outcome,
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            ..
+        }
+    ));
+    assert_eq!(lines_seen, 2);
+    assert_eq!(parsed_gc, RemovedBatch::from_parts(42, 1024 * 1024).ok());
+
+    // 3. `run_user_phase_entrypoint` fails closed (exit 2) if invoked under `RootTargetingUser`.
+    let root_targeting_user = ExecutionPrivilege::RootTargetingUser {
+        target: NonRootPasswdEntry {
+            name: tester_user(),
+            uid: NonZeroU32::new(1000).expect("1000 > 0"),
+            gid: 100,
+            home_dir: AbsPath::from_absolute(Path::new("/home/tester")).expect("valid home"),
+        },
+    };
+    let worker_args = UserPhaseWorkerArgs {
+        user: tester_user(),
+        projects_dir: SafeProjectsDir::try_from_abs(
+            AbsPath::from_absolute(Path::new("/home/tester/Projects")).expect("valid path"),
+        )
+        .expect("safe projects dir"),
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+        nix_gc_age_days: NixGcAgeDays::DEFAULT,
+        mode: CleanupMode::DryRun,
+        now_ns: TimestampNs::now(),
+    };
+    let exit_code = crate::run_user_phase_entrypoint(
+        &root_targeting_user,
+        &worker_args,
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert_eq!(exit_code, 2);
 }

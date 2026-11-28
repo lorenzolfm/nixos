@@ -374,6 +374,7 @@ pub fn try_acquire_cargo_lock(lock_file: &NonRootAbsPath) -> CargoLockProbe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnlinkStaleLinkOutcome {
     Removed { mtime_ns: i128 },
+    SkippedGone,
     SkippedNotSymlink,
     SkippedFresh,
     SkippedNonNixTarget,
@@ -401,9 +402,21 @@ pub fn verify_and_unlink_stale_nix_symlink(
             )
         })?;
 
-    let parent_fd = open_dir_nofollow_from(projects_root, rel_parent)?;
+    let parent_fd = match open_dir_nofollow_from(projects_root, rel_parent) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(UnlinkStaleLinkOutcome::SkippedGone);
+        }
+        Err(err) => return Err(err),
+    };
     let link_name = link_path.file_name();
-    let link_stat = fstatat_nofollow(parent_fd.as_raw_fd(), &link_name)?;
+    let link_stat = match fstatat_nofollow(parent_fd.as_raw_fd(), &link_name) {
+        Ok(stat) => stat,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(UnlinkStaleLinkOutcome::SkippedGone);
+        }
+        Err(err) => return Err(err),
+    };
     if (link_stat.st_mode & libc::S_IFMT) != libc::S_IFLNK {
         return Ok(UnlinkStaleLinkOutcome::SkippedNotSymlink);
     }
@@ -414,7 +427,14 @@ pub fn verify_and_unlink_stale_nix_symlink(
     }
 
     let mut target_prefix_buf = [0u8; 64];
-    let target_len = readlinkat_prefix(parent_fd.as_raw_fd(), &link_name, &mut target_prefix_buf)?;
+    let target_len =
+        match readlinkat_prefix(parent_fd.as_raw_fd(), &link_name, &mut target_prefix_buf) {
+            Ok(len) => len,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(UnlinkStaleLinkOutcome::SkippedGone);
+            }
+            Err(err) => return Err(err),
+        };
     let target_prefix = target_prefix_buf
         .get(..target_len)
         .expect("target_len <= target_prefix_buf.len()");
@@ -422,7 +442,15 @@ pub fn verify_and_unlink_stale_nix_symlink(
         return Ok(UnlinkStaleLinkOutcome::SkippedNonNixTarget);
     }
 
-    unlinkat_entry(parent_fd.as_raw_fd(), &link_name, 0)?;
+    // SAFETY: `parent_fd` is open and `link_name` is a validated NUL-terminated component.
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), link_name.as_cstr().as_ptr(), 0) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(UnlinkStaleLinkOutcome::SkippedGone);
+        }
+        return Err(err);
+    }
     Ok(UnlinkStaleLinkOutcome::Removed {
         mtime_ns: refreshed_mtime_ns,
     })
@@ -870,12 +898,112 @@ pub fn format_local_timestamp() -> String {
     )
 }
 
+/// A directory pinned under a verified parent `dirfd` (`O_DIRECTORY | O_NOFOLLOW`),
+/// allowing callers to inspect the exact opened inode before deleting it without
+/// re-opening by pathname.
+pub struct OpenedRmtreeDir {
+    top_parent_fd: OwnedFd,
+    root_fd: OwnedFd,
+    root_name: EntryName,
+    root_stat: DirEntryStat,
+    display_root: NonRootAbsPath,
+}
+
+impl OpenedRmtreeDir {
+    /// Open `target` under `anchor_root` with `O_DIRECTORY | O_NOFOLLOW`.
+    ///
+    /// Returns `Ok(None)` if `target` (or an intermediate parent) vanished (`ENOENT`),
+    /// `Err(RmtreeError::UnsafePath(_))` on forbidden paths or symlink/non-directory swaps,
+    /// and `Ok(Some(_))` with the pinned directory descriptor on success.
+    pub fn open_under(
+        anchor_root: &AbsPath,
+        target: &NonRootAbsPath,
+    ) -> Result<Option<Self>, RmtreeError> {
+        check_not_forbidden_delete(target)?;
+
+        let parent_abs = target.parent();
+        let rel_parent = parent_abs
+            .as_path()
+            .strip_prefix(anchor_root.as_path())
+            .map_err(|_| {
+                RmtreeError::UnsafePath(format!(
+                    "refusing to rmtree {} outside anchor {}",
+                    target.display(),
+                    anchor_root.display()
+                ))
+            })?;
+        let top_parent_fd = match open_dir_nofollow_from(anchor_root, rel_parent) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err)
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || err.raw_os_error() == Some(libc::ENOTDIR) =>
+            {
+                return Err(RmtreeError::UnsafePath(format!(
+                    "refusing to traverse symlinked parent of {}",
+                    target.display()
+                )));
+            }
+            Err(err) => return Err(RmtreeError::Io(err)),
+        };
+
+        let root_name = target.file_name();
+        let root_fd =
+            match open_subdir_nofollow(top_parent_fd.as_raw_fd(), &root_name, target.as_path()) {
+                Ok(fd) => fd,
+                Err(RmtreeError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            };
+        let raw_stat = fstat_fd(root_fd.as_raw_fd())?;
+        let root_stat = stat_to_entry_stat(&raw_stat);
+
+        Ok(Some(Self {
+            top_parent_fd,
+            root_fd,
+            root_name,
+            root_stat,
+            display_root: target.clone(),
+        }))
+    }
+
+    pub const fn stat(&self) -> DirEntryStat {
+        self.root_stat
+    }
+
+    /// Open a fresh rewound `OpenDir` stream over this pinned directory descriptor.
+    pub fn dup_open_dir(&self) -> io::Result<OpenDir> {
+        OpenDir::from_dup_fd(self.root_fd.as_raw_fd())
+    }
+
+    /// Delete this exact pinned directory tree, verifying `(st_dev, st_ino)` before final `rmdir`.
+    pub fn remove_all(self) -> Result<(), RmtreeError> {
+        safe_rmtree_opened_dir(
+            self.top_parent_fd,
+            self.root_fd,
+            self.root_name,
+            self.root_stat,
+            &self.display_root,
+            RMDIR_BATCH_MAX,
+            None,
+        )
+    }
+}
+
 /// Delete a real directory tree under `anchor_root`, walking intermediate parent
 /// components from `anchor_root` with `O_NOFOLLOW` so parent-symlink swaps
 /// cannot redirect deletion outside the scanned root.
-pub fn safe_rmtree_under(
+///
+/// When `defer_root_file` is `Some(name)` (such as `.cargo-lock`), that direct
+/// non-directory child of `target` is unlinked last — only after every other
+/// file and subdirectory inside `target` has been removed — so an advisory
+/// `flock` held on that inode continues to block concurrent builds across the
+/// entire recursive deletion.
+pub fn safe_rmtree_under_defer_root_file(
     anchor_root: &AbsPath,
     target: &NonRootAbsPath,
+    defer_root_file: Option<&EntryName>,
 ) -> Result<(), RmtreeError> {
     check_not_forbidden_delete(target)?;
 
@@ -901,7 +1029,13 @@ pub fn safe_rmtree_under(
         }
     })?;
 
-    safe_rmtree_from_parent_fd(top_parent_fd, target.file_name(), target, RMDIR_BATCH_MAX)
+    safe_rmtree_from_parent_fd(
+        top_parent_fd,
+        target.file_name(),
+        target,
+        RMDIR_BATCH_MAX,
+        defer_root_file,
+    )
 }
 
 /// Delete a real directory tree iteratively using `dirfd` and `O_NOFOLLOW`.
@@ -927,6 +1061,15 @@ pub fn safe_rmtree_with_batch_max(
     root: &NonRootAbsPath,
     batch_max: usize,
 ) -> Result<(), RmtreeError> {
+    safe_rmtree_with_batch_max_and_defer(root, batch_max, None)
+}
+
+#[cfg(test)]
+pub fn safe_rmtree_with_batch_max_and_defer(
+    root: &NonRootAbsPath,
+    batch_max: usize,
+    defer_root_file: Option<&EntryName>,
+) -> Result<(), RmtreeError> {
     assert!(batch_max > 0, "batch_max must be positive");
     assert!(
         batch_max <= RMDIR_BATCH_MAX,
@@ -936,7 +1079,13 @@ pub fn safe_rmtree_with_batch_max(
     check_not_forbidden_delete(root)?;
     let parent_path = root.parent();
     let top_parent_fd = open_dir_path(&parent_path)?;
-    safe_rmtree_from_parent_fd(top_parent_fd, root.file_name(), root, batch_max)
+    safe_rmtree_from_parent_fd(
+        top_parent_fd,
+        root.file_name(),
+        root,
+        batch_max,
+        defer_root_file,
+    )
 }
 
 fn check_not_forbidden_delete(target: &NonRootAbsPath) -> Result<(), RmtreeError> {
@@ -966,14 +1115,35 @@ fn safe_rmtree_from_parent_fd(
     root_name: EntryName,
     display_root: &NonRootAbsPath,
     batch_max: usize,
+    defer_root_file: Option<&EntryName>,
 ) -> Result<(), RmtreeError> {
     let root_fd = open_subdir_nofollow(
         top_parent_fd.as_raw_fd(),
         &root_name,
         display_root.as_path(),
     )?;
-    let root_stat = fstat_fd(root_fd.as_raw_fd())?;
-    let root_device_id = dev_to_u64(root_stat.st_dev);
+    let root_stat = stat_to_entry_stat(&fstat_fd(root_fd.as_raw_fd())?);
+    safe_rmtree_opened_dir(
+        top_parent_fd,
+        root_fd,
+        root_name,
+        root_stat,
+        display_root,
+        batch_max,
+        defer_root_file,
+    )
+}
+
+fn safe_rmtree_opened_dir(
+    top_parent_fd: OwnedFd,
+    root_fd: OwnedFd,
+    root_name: EntryName,
+    root_stat: DirEntryStat,
+    display_root: &NonRootAbsPath,
+    batch_max: usize,
+    defer_root_file: Option<&EntryName>,
+) -> Result<(), RmtreeError> {
+    let root_device_id = root_stat.device_id;
 
     let mut stack: Vec<RmDirFrame> = Vec::with_capacity(WALK_DEPTH_MAX);
     stack.push(RmDirFrame {
@@ -1050,10 +1220,18 @@ fn safe_rmtree_from_parent_fd(
 
         // Read one bounded batch with a duplicated DIR* stream and close it
         // BEFORE unlinking entries (safe on both ext4 and APFS).
-        let current_fd = stack.last().expect("stack is non-empty").dir_fd.as_raw_fd();
-        let (batch_files, batch_subdirs) = read_dir_batch(current_fd, root_device_id, batch_max)?;
+        let (current_fd, current_depth) = {
+            let frame = stack.last().expect("stack is non-empty");
+            (frame.dir_fd.as_raw_fd(), frame.depth)
+        };
+        let active_defer = if current_depth == 0 {
+            defer_root_file
+        } else {
+            None
+        };
+        let batch = read_dir_batch(current_fd, root_device_id, batch_max, active_defer)?;
 
-        for file_name in &batch_files {
+        for file_name in &batch.files {
             entries_processed_count = entries_processed_count.saturating_add(1);
             if entries_processed_count > TREE_WALK_ENTRIES_MAX {
                 return Err(RmtreeError::UnsafePath(format!(
@@ -1064,13 +1242,26 @@ fn safe_rmtree_from_parent_fd(
             unlinkat_entry(current_fd, file_name, 0)?;
         }
 
-        if !batch_subdirs.is_empty() {
+        if !batch.subdirs.is_empty() {
             let frame = stack.last_mut().expect("stack is non-empty");
-            frame.pending_subdirs = batch_subdirs;
+            frame.pending_subdirs = batch.subdirs;
             continue;
         }
 
-        if batch_files.is_empty() {
+        if batch.files.is_empty() {
+            if batch.saw_deferred_file
+                && let Some(deferred_name) = active_defer
+            {
+                entries_processed_count = entries_processed_count.saturating_add(1);
+                if entries_processed_count > TREE_WALK_ENTRIES_MAX {
+                    return Err(RmtreeError::UnsafePath(format!(
+                        "safe_rmtree exceeded {TREE_WALK_ENTRIES_MAX} entries limit on {}",
+                        display_root.display()
+                    )));
+                }
+                unlinkat_entry(current_fd, deferred_name, 0)?;
+            }
+
             let popped = stack.pop().expect("stack is non-empty");
             // Close the directory fd explicitly before rmdir on its parent.
             drop(popped.dir_fd);
@@ -1082,11 +1273,34 @@ fn safe_rmtree_from_parent_fd(
                     display_root.display()
                 )));
             }
-            let parent_fd = match stack.last() {
-                Some(parent_frame) => parent_frame.dir_fd.as_raw_fd(),
-                None => top_parent_fd.as_raw_fd(),
-            };
-            rmdirat_entry(parent_fd, &popped.name)?;
+            if stack.is_empty() {
+                // Re-verify `(st_dev, st_ino)` on the top-level directory name before `rmdir`
+                // so a concurrent rename swap cannot remove an uninspected replacement directory.
+                match fstatat_nofollow(top_parent_fd.as_raw_fd(), &popped.name) {
+                    Ok(cur_stat) => {
+                        let cur_entry = stat_to_entry_stat(&cur_stat);
+                        if !cur_entry.is_dir
+                            || cur_entry.device_id != root_stat.device_id
+                            || cur_entry.ino != root_stat.ino
+                        {
+                            return Err(RmtreeError::UnsafePath(format!(
+                                "directory entry changed before rmdir: {}",
+                                display_root.display()
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(RmtreeError::Io(err)),
+                }
+                rmdirat_entry(top_parent_fd.as_raw_fd(), &popped.name)?;
+            } else {
+                let parent_fd = stack
+                    .last()
+                    .expect("stack verified non-empty")
+                    .dir_fd
+                    .as_raw_fd();
+                rmdirat_entry(parent_fd, &popped.name)?;
+            }
         }
     }
 
@@ -1097,6 +1311,7 @@ fn safe_rmtree_from_parent_fd(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirEntryStat {
     pub is_dir: bool,
+    pub uid: u32,
     pub mtime_ns: i128,
     pub blocks: u64,
     pub nlink: u64,
@@ -1112,6 +1327,7 @@ fn stat_to_entry_stat(stat_buf: &libc::stat) -> DirEntryStat {
     let blocks = u64::try_from(stat_buf.st_blocks).unwrap_or(0);
     DirEntryStat {
         is_dir: (stat_buf.st_mode & libc::S_IFMT) == libc::S_IFDIR,
+        uid: stat_buf.st_uid,
         mtime_ns: stat_mtime_ns(stat_buf),
         blocks,
         nlink,
@@ -1139,6 +1355,25 @@ impl OpenDir {
         Ok(Self {
             stream: DirStream { ptr: raw_dir },
         })
+    }
+
+    /// Duplicate an open directory descriptor into a fresh rewound `OpenDir` stream
+    /// without transferring ownership of `dir_fd`.
+    pub fn from_dup_fd(dir_fd: RawFd) -> io::Result<Self> {
+        assert!(dir_fd >= 0);
+        // SAFETY: `dir_fd` is a valid open directory descriptor.
+        let dup_raw_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup_raw_fd` is a freshly duplicated owned file descriptor.
+        let owned_dup = unsafe { OwnedFd::from_raw_fd(dup_raw_fd) };
+        let dir = Self::from_owned_fd(owned_dup)?;
+        // SAFETY: `dir.stream.ptr` is a valid open `DIR*`.
+        unsafe {
+            libc::rewinddir(dir.stream.ptr);
+        }
+        Ok(dir)
     }
 
     fn raw_fd(&self) -> io::Result<RawFd> {
@@ -1238,11 +1473,18 @@ impl Drop for DirStream {
     }
 }
 
+struct DirBatch {
+    files: Vec<EntryName>,
+    subdirs: Vec<EntryName>,
+    saw_deferred_file: bool,
+}
+
 fn read_dir_batch(
     dir_fd: RawFd,
     root_device_id: u64,
     batch_max: usize,
-) -> Result<(Vec<EntryName>, Vec<EntryName>), RmtreeError> {
+    defer_file: Option<&EntryName>,
+) -> Result<DirBatch, RmtreeError> {
     assert!(dir_fd >= 0);
     assert!(batch_max > 0);
     assert!(batch_max <= RMDIR_BATCH_MAX);
@@ -1274,8 +1516,9 @@ fn read_dir_batch(
 
     let mut batch_files = Vec::new();
     let mut batch_subdirs = Vec::new();
+    let mut saw_deferred_file = false;
 
-    // Bounded loop: handles `.`, `..`, and concurrent ENOENT races while capping work.
+    // Bounded loop: handles `.`, `..`, deferred entry, and concurrent ENOENT races while capping work.
     for _ in 0..TREE_WALK_ENTRIES_MAX {
         if batch_files.len().saturating_add(batch_subdirs.len()) >= batch_max {
             break;
@@ -1312,6 +1555,8 @@ fn read_dir_batch(
                 )));
             }
             batch_subdirs.push(entry_name);
+        } else if defer_file.is_some_and(|deferred| deferred == &entry_name) {
+            saw_deferred_file = true;
         } else {
             batch_files.push(entry_name);
         }
@@ -1319,7 +1564,11 @@ fn read_dir_batch(
 
     drop(dir_stream);
     assert!(batch_files.len().saturating_add(batch_subdirs.len()) <= batch_max);
-    Ok((batch_files, batch_subdirs))
+    Ok(DirBatch {
+        files: batch_files,
+        subdirs: batch_subdirs,
+        saw_deferred_file,
+    })
 }
 
 fn open_dir_nofollow_from(root: &AbsPath, rel_parent: &Path) -> io::Result<OwnedFd> {

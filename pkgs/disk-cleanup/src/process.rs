@@ -394,16 +394,14 @@ where
     if !stdout_line_buf.is_empty() && stdout_lines_count < options.stream_lines_max.get() {
         stdout_lines_count += 1;
         if let Some(callback) = on_stdout_line.as_mut() {
-            let text = String::from_utf8_lossy(&stdout_line_buf);
-            callback(&text);
+            with_bounded_line(&stdout_line_buf, callback);
         }
     }
     if !stderr_line_buf.is_empty()
         && stderr_lines_count < options.stream_lines_max.get()
         && let Some(callback) = on_stderr_line.as_mut()
     {
-        let text = String::from_utf8_lossy(&stderr_line_buf);
-        callback(&text);
+        with_bounded_line(&stderr_line_buf, callback);
     }
 
     drop(stdout_pipe);
@@ -535,8 +533,7 @@ where
             if lines_count < lines_max.get() {
                 lines_count += 1;
                 if let Some(cb) = callback.as_deref_mut() {
-                    let text = String::from_utf8_lossy(line_buffer);
-                    cb(&text);
+                    with_bounded_line(line_buffer, cb);
                 }
             }
             line_buffer.clear();
@@ -556,6 +553,38 @@ where
     assert!(line_buffer.len() <= SUBPROCESS_LINE_BYTES_MAX);
     assert!(lines_count <= lines_max.get());
     lines_count
+}
+
+fn with_bounded_line<F>(bytes: &[u8], mut callback: F)
+where
+    F: FnMut(&str),
+{
+    assert!(
+        bytes.len() <= SUBPROCESS_LINE_BYTES_MAX,
+        "line_buffer exceeded SUBPROCESS_LINE_BYTES_MAX"
+    );
+    match std::str::from_utf8(bytes) {
+        Ok(valid) => callback(valid),
+        Err(_) => {
+            // `from_utf8_lossy` replaces invalid bytes (or a multi-byte scalar split at
+            // `SUBPROCESS_LINE_BYTES_MAX`) with 3-byte U+FFFD; re-clamp on a UTF-8 boundary
+            // so downstream callbacks always receive `len <= SUBPROCESS_LINE_BYTES_MAX`.
+            let mut lossy = String::from_utf8_lossy(bytes).into_owned();
+            if lossy.len() > SUBPROCESS_LINE_BYTES_MAX {
+                let mut boundary = SUBPROCESS_LINE_BYTES_MAX;
+                for _ in 0..4 {
+                    if lossy.is_char_boundary(boundary) {
+                        break;
+                    }
+                    boundary = boundary.saturating_sub(1);
+                }
+                assert!(lossy.is_char_boundary(boundary));
+                lossy.truncate(boundary);
+            }
+            assert!(lossy.len() <= SUBPROCESS_LINE_BYTES_MAX);
+            callback(&lossy);
+        }
+    }
 }
 
 fn duration_to_poll_ms(remaining: Duration) -> i32 {

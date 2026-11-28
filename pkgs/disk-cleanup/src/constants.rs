@@ -32,7 +32,9 @@ pub const PATH_ENTRIES_MAX: usize = 256;
 pub const PATH_COMPONENTS_MAX: usize = 256;
 pub const ENV_VARS_MAX: usize = 4096;
 pub const WALK_DEPTH_MAX: usize = 64;
-pub const TARGET_MTIME_DEPTH_MAX: usize = 3;
+// Covers modern Cargo `target/<triple>/<profile>/build/<crate>/<hash>/{out,fingerprint}/*` (depth 7)
+// as well as cross-target `incremental/` and legacy `.fingerprint/` layouts.
+pub const TARGET_MTIME_DEPTH_MAX: usize = 7;
 pub const PROJECTS_WALK_ENTRIES_MAX: usize = 500_000;
 pub const TREE_WALK_ENTRIES_MAX: usize = 2_000_000;
 pub const TMP_DIR_ENTRIES_MAX: usize = 100_000;
