@@ -496,11 +496,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795919509,
-        "narHash": "sha256-gDNpgY7mQQKIPTM38tRfQv3/7W0VfxcRUJ3Ucp+mz2Y=",
+        "lastModified": 1795947728,
+        "narHash": "sha256-XBzeup1QEunwzTGLkEP0j7J/OpcdNQPi11pQgi1nwwU=",
         "owner": "lorenzolfm",
         "repo": "lune",
-        "rev": "cb19f527b15b83ca89fc523941779c1865ebf1f7",
+        "rev": "732e1d175fa9b5cb0ae2741578bf5ae77eb4d7c4",
         "type": "github"
       },
       "original": {
@@ -773,11 +773,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795860178,
-        "narHash": "sha256-ohgonNy3+RvquNpQVDOiI7lanO246mw1qZ/RaBIXUFE=",
+        "lastModified": 1795946696,
+        "narHash": "sha256-B/eSq/sL/JDRiuIJ9gm/SbcbWR+e637Rq1VoD1mBy84=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "f88aa8dea8f4136a0897fd7baddb3a07481f29f6",
+        "rev": "2218bb2a9ebb59adb5280d7be8e67ac792d26a01",
         "type": "github"
       },
       "original": {
