@@ -13,7 +13,7 @@
   "model": "opus[1m]",
   "statusLine": {
     "type": "command",
-    "command": "~/.claude/statusline.sh",
+    "command": "exec \"$HOME\"/'.claude/lune-statusline.sh'",
     "padding": 0
   },
   "enabledPlugins": {
