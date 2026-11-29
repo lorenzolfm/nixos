@@ -19,13 +19,14 @@ vim.ui_attach(vim.api.nvim_create_namespace("nvim-smoke"), { ext_messages = true
     end
 end)
 
--- Lazy reports a failing `config`, `init` or `build` through `vim.schedule`.
+-- Lazy reports a failing `config`, `init` or `build` through `vim.schedule`. Returns false if
+-- those callbacks did not run within 5 s, so an error could still be pending.
 local function flush()
     local flushed = false
     vim.schedule(function()
         flushed = true
     end)
-    vim.wait(5000, function()
+    return vim.wait(5000, function()
         return flushed
     end)
 end
@@ -36,7 +37,9 @@ local function check()
         lazy.load({ plugins = { plugin } })
         -- noice replaces `vim.notify`, and would swallow the errors of every plugin after it.
         vim.notify = notify
-        flush()
+        if not flush() then
+            table.insert(errors, plugin.name .. ": scheduled work did not finish within 5 s")
+        end
         if not plugin._.loaded then
             table.insert(errors, plugin.name .. " did not load")
         end

@@ -12,6 +12,14 @@
   linked = links.common ++ links.linux ++ links.darwin;
   homeFiles = map (lib.removePrefix "${toString ./home}/") (map toString (lib.filesystem.listFilesRecursive ./home));
   isLinked = file: lib.any (path: file == path || lib.hasPrefix "${path}/" file) linked;
+  # An entry under another is a link inside a directory that is already a link
+  # into the checkout; a repeated one is dropped by listToAttrs without a word.
+  # Both are O(n^2) over the entries, a few dozen.
+  repeated = lib.filter (path: lib.count (other: other == path) linked > 1) (lib.unique linked);
+  nested = lib.filter (path: lib.any (other: lib.hasPrefix "${other}/" path) linked) linked;
+
+  # Every JSON file Home Manager links. The installed skills are upstream's.
+  jsonFiles = lib.filter (file: lib.hasSuffix ".json" file && !lib.hasPrefix ".agents/skills/" file) homeFiles;
 
   lock = (lib.importJSON ./home/.agents/.skill-lock.json).skills;
   locked = lib.attrNames lock;
@@ -41,6 +49,8 @@ in
         (lib.filter (file: !isLinked file) homeFiles)}
       ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix links ${path}, which is not in home/.")
         (lib.filter (path: !builtins.pathExists (./home + "/${path}")) linked)}
+      ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix lists ${path} more than once.") repeated}
+      ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix lists ${path}, which is inside another entry.") nested}
       [ -z "$failed" ]
     '';
 
@@ -50,12 +60,11 @@ in
       done
     '';
 
+    # waybar's config.jsonc may carry comments, which jq rejects, so it is listed
+    # by hand; it has none today.
     json = gate "json" [pkgs.jq] ''
       jq empty \
-        ${./home/.claude/settings.json} \
-        ${./home/.agents/.skill-lock.json} \
-        ${./home/.config/hypr/.luarc.json} \
-        ${./home/.config/nvim/lazy-lock.json} \
+        ${lib.escapeShellArgs (map (file: "${./home + "/${file}"}") jsonFiles)} \
         ${./home/.config/waybar/config.jsonc}
     '';
 
@@ -77,12 +86,17 @@ in
       git init --quiet
       git add --all --force
       tree=$(git write-tree)
-      ${lib.concatMapStrings (name: ''
-          if [ "$(git rev-parse "$tree:${name}")" != ${lock.${name}.skillFolderHash} ]; then
+      ${lib.concatMapStrings (name: let
+        hash = lock.${name}.skillFolderHash;
+      in
+        # An empty or malformed hash would make `[` fail, which `if` reads as a match.
+        assert lib.assertMsg (builtins.match "[0-9a-f]{40}" hash != null)
+        "home/.agents/.skill-lock.json: ${name} has skillFolderHash '${hash}', not a git tree hash."; ''
+          if [ "$(git rev-parse "$tree":${lib.escapeShellArg name})" != ${lib.escapeShellArg hash} ]; then
             ${fail "${name} differs from the version the lock file pins. Publish the edit upstream, or revert it."}
           fi
         '')
-        (lib.intersectLists installed locked)}
+      (lib.intersectLists installed locked)}
 
       [ -z "$failed" ]
     '';

@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       changed: ${{ steps.hand-off.outputs.changed }}
-      verified: ${{ steps.verify.outcome == 'success' }}
+      verified: ${{ steps.update.outcome == 'success' && steps.verify.outcome == 'success' }}
     env:
       XDG_CONFIG_HOME: ${{ github.workspace }}/home/.config
     steps:
@@ -33,7 +33,10 @@ jobs:
       - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31.11.2
         with:
           github_access_token: ${{ github.token }}
+      # Fails when a plugin did not update; the rest still move, and the summary names it.
       - name: Update the plugins
+        id: update
+        continue-on-error: true
         run: |
           export UPDATE_SUMMARY="$RUNNER_TEMP/body.md"
           nix develop .#nvim --command nvim --headless --cmd "luafile .github/nvim-update.lua"
@@ -45,7 +48,7 @@ jobs:
         uses: ./.github/actions/hand-off
         with:
           name: nvim-plugins
-          verified: ${{ steps.verify.outcome }}
+          verified: ${{ steps.update.outcome == 'success' && steps.verify.outcome || 'failure' }}
 
   skills:
     name: bump skills
@@ -63,13 +66,14 @@ jobs:
           github_access_token: ${{ github.token }}
       # The skills CLI installs under ~/.agents, which Home Manager links to home/.agents.
       - run: ln -s "$GITHUB_WORKSPACE/home/.agents" ~/.agents
+      # The CLI is pinned: it runs upstream code with this job's token. Bump it by hand.
       - name: Update the skills
         env:
           DO_NOT_TRACK: "1"
           # Read-only in this job. It lifts the rate limit on the CLI's GitHub API calls.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          nix develop .#skills --command npx --yes skills update --global --yes | tee "$RUNNER_TEMP/skills.log"
+          nix develop .#skills --command npx --yes skills@1.9.1 update --global --yes | tee "$RUNNER_TEMP/skills.log"
           { echo '```'; sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$RUNNER_TEMP/skills.log" | tr -d '\r'; echo '```'; } > "$RUNNER_TEMP/body.md"
           # A flake sees only the files git tracks, and an update can add files.
           git add --all home/.agents
