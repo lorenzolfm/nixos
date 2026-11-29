@@ -1,0 +1,119 @@
+start-at-login = true
+
+# AeroSpace hides other workspaces' windows off-screen, which shrinks every window in Mission
+# Control. Grouping windows by application keeps them legible. Dock restarts only when the
+# setting changes.
+after-startup-command = [
+  'exec-and-forget [ "$(defaults read com.apple.dock expose-group-apps 2>/dev/null)" = 1 ] || { defaults write com.apple.dock expose-group-apps -bool true && killall Dock; }',
+]
+
+# Normalizations
+enable-normalization-flatten-containers = true
+enable-normalization-opposite-orientation-for-nested-containers = true
+
+# Mouse follows focus
+on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
+on-focus-changed = ['move-mouse window-lazy-center']
+
+# Gaps (matching hyprland: gaps_in = 5, gaps_out = 20)
+[gaps]
+inner.horizontal = 5
+inner.vertical = 5
+outer.left = 20
+outer.right = 20
+outer.bottom = 20
+outer.top = 20
+
+# Main keybindings
+[mode.main.binding]
+
+# Focus (alt+h/j/k/l)
+alt-h = 'focus left'
+alt-j = 'focus down'
+alt-k = 'focus up'
+alt-l = 'focus right'
+
+# Move window (alt+shift+h/j/k/l)
+alt-shift-h = 'move left'
+alt-shift-j = 'move down'
+alt-shift-k = 'move up'
+alt-shift-l = 'move right'
+
+# Switch workspace (alt+1..0)
+alt-1 = 'workspace 1'
+alt-2 = 'workspace 2'
+alt-3 = 'workspace 3'
+alt-4 = 'workspace 4'
+alt-5 = 'workspace 5'
+alt-6 = 'workspace 6'
+alt-7 = 'workspace 7'
+alt-8 = 'workspace 8'
+alt-9 = 'workspace 9'
+alt-0 = 'workspace 10'
+
+# Move window to workspace (alt+shift+1..0)
+alt-shift-1 = 'move-node-to-workspace 1'
+alt-shift-2 = 'move-node-to-workspace 2'
+alt-shift-3 = 'move-node-to-workspace 3'
+alt-shift-4 = 'move-node-to-workspace 4'
+alt-shift-5 = 'move-node-to-workspace 5'
+alt-shift-6 = 'move-node-to-workspace 6'
+alt-shift-7 = 'move-node-to-workspace 7'
+alt-shift-8 = 'move-node-to-workspace 8'
+alt-shift-9 = 'move-node-to-workspace 9'
+alt-shift-0 = 'move-node-to-workspace 10'
+
+# Close window (alt+shift+q)
+alt-shift-q = 'close'
+
+# Toggle floating/tiling (alt+v)
+alt-v = 'layout floating tiling'
+
+# Fullscreen (alt+f)
+alt-f = 'fullscreen'
+
+# App-to-workspace rules
+[[on-window-detected]]
+if.app-id = 'com.mitchellh.ghostty'
+run = 'move-node-to-workspace 1'
+
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+run = 'move-node-to-workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace 4'
+
+[[on-window-detected]]
+if.app-id = 'net.whatsapp.WhatsApp'
+run = 'move-node-to-workspace 5'
+
+[[on-window-detected]]
+if.app-id = 'ru.keepcoder.Telegram'
+run = 'move-node-to-workspace 7'
+
+[[on-window-detected]]
+if.app-id = 'org.whispersystems.signal-desktop'
+run = 'move-node-to-workspace 8'
+
+[[on-window-detected]]
+if.app-id = 'com.hnc.Discord'
+run = 'move-node-to-workspace 9'
+
+# Workspace-to-monitor assignment (matching hyprland: 1-5 on DP-6, 6 on HDMI-A-2).
+# 7-9 hold the chat apps and stay on the main monitor.
+# Monitors are pinned by name because opening the MacBook lid can make the built-in display
+# the macOS main monitor, and 'secondary' only matches when exactly two monitors are
+# connected. 'main' and 'secondary' are fallbacks for when the external monitors are absent.
+# VG32VQ1B is the ASUS QHD monitor, LU28R55 the Samsung 4K monitor.
+[workspace-to-monitor-force-assignment]
+1 = ['VG32VQ1B', 'main']
+2 = ['VG32VQ1B', 'main']
+3 = ['VG32VQ1B', 'main']
+4 = ['VG32VQ1B', 'main']
+5 = ['VG32VQ1B', 'main']
+6 = ['LU28R55', 'secondary']
+7 = ['VG32VQ1B', 'main']
+8 = ['VG32VQ1B', 'main']
+9 = ['VG32VQ1B', 'main']

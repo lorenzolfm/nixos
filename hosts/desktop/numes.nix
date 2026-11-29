@@ -4,11 +4,9 @@
   lib,
   pkgs,
   ...
-}:
-let
-  numes = pkgs.callPackage ../../pkgs/numes { };
-in
-{
+}: let
+  numes = pkgs.callPackage ../../pkgs/numes {};
+in {
   sops.secrets."numes-api-key" = {
     owner = "lorenzo";
     mode = "0400";

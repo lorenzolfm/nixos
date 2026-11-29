@@ -2,6 +2,10 @@
 # builds: this catches typos, renamed or removed options after a nixpkgs bump,
 # and broken module wiring in a couple of minutes. Patched packages that stop
 # building are not caught here; that needs a build job.
+#
+# Then the gates in checks.nix, plus the two that need the network: Neovim
+# starting on the plugins lazy-lock.json pins, and a secret scan over the
+# whole history, since this repository is public.
 name: check
 
 on:
@@ -10,6 +14,7 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Actions are pinned to a commit, as in every workflow here: a tag can be moved.
 permissions:
   contents: read
 
@@ -28,8 +33,8 @@ jobs:
             attr: darwinConfigurations.work-macbook.system
     name: eval ${{ matrix.host }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Evaluate ${{ matrix.host }}
         run: nix eval --raw ".#${{ matrix.attr }}.drvPath"
 
@@ -48,7 +53,38 @@ jobs:
             args: check .
     name: lint ${{ matrix.tool }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Run ${{ matrix.tool }}
         run: nix run --inputs-from . "nixpkgs#${{ matrix.tool }}" -- ${{ matrix.args }}
+
+  flake:
+    name: nix flake check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - run: nix flake check --print-build-logs
+
+  nvim:
+    name: neovim starts clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      XDG_CONFIG_HOME: ${{ github.workspace }}/home/.config
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - run: nix develop .#nvim --command nvim --headless --cmd "luafile .github/nvim-smoke.lua"
+
+  secrets:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - run: nix shell --inputs-from . nixpkgs#gitleaks --command gitleaks git --no-banner --redact

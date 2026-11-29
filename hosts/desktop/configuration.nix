@@ -1,6 +1,4 @@
-{ pkgs, ... }:
-
-{
+{pkgs, ...}: {
   imports = [
     ../common/configuration.nix
     ../common/attic.nix
@@ -20,14 +18,16 @@
   nixpkgs.overlays = [
     (_final: prev: {
       librepods = prev.librepods.overrideAttrs (old: {
-        patches = (old.patches or [ ]) ++ [
-          ../../pkgs/librepods/0001-match-sinks-by-mac-not-name.patch
-          ../../pkgs/librepods/0002-guard-null-sink-info.patch
-          ../../pkgs/librepods/0003-pause-on-ear-removal-without-tearing-down-sink.patch
-          ../../pkgs/librepods/0004-read-mpris-properties-without-introspection.patch
-        ];
+        patches =
+          (old.patches or [])
+          ++ [
+            ../../pkgs/librepods/0001-match-sinks-by-mac-not-name.patch
+            ../../pkgs/librepods/0002-guard-null-sink-info.patch
+            ../../pkgs/librepods/0003-pause-on-ear-removal-without-tearing-down-sink.patch
+            ../../pkgs/librepods/0004-read-mpris-properties-without-introspection.patch
+          ];
         # The patches are rooted at the repo, but sourceRoot is source/linux.
-        patchFlags = [ "-p2" ];
+        patchFlags = ["-p2"];
       });
     })
   ];
@@ -77,7 +77,7 @@
           ];
         };
         "br-*" = {
-          allowedTCPPorts = [ 8000 ];
+          allowedTCPPorts = [8000];
         };
       };
     };
@@ -119,7 +119,7 @@
         layout = "us";
         variant = "";
       };
-      videoDrivers = [ "nvidia" ];
+      videoDrivers = ["nvidia"];
     };
     displayManager.gdm.enable = true;
     displayManager.defaultSession = "hyprland-uwsm";
@@ -178,7 +178,7 @@
   # the unit bluez already installs at the same path).
   systemd.user.services.mpris-proxy = {
     overrideStrategy = "asDropin";
-    wantedBy = [ "default.target" ];
+    wantedBy = ["default.target"];
   };
 
   users.users.lorenzo = {
@@ -228,7 +228,7 @@
 
     systemPackages = with pkgs; [
       (appimage-run.override {
-        extraPkgs = pkgs: [ pkgs.libxshmfence ];
+        extraPkgs = pkgs: [pkgs.libxshmfence];
       })
       bitcoin
       boost
@@ -340,7 +340,7 @@
 
   xdg.portal = {
     enable = true;
-    extraPortals = [ pkgs.xdg-desktop-portal-gtk ];
+    extraPortals = [pkgs.xdg-desktop-portal-gtk];
     xdgOpenUsePortal = true;
   };
 

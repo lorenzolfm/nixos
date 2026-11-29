@@ -1,8 +1,10 @@
 # The work Mac. Everything both Macs share is in ../darwin. No linux-builder,
 # attic or sops here, and none of the personal casks.
-{ lib, pkgs, ... }:
-
 {
+  lib,
+  pkgs,
+  ...
+}: {
   imports = [
     ../darwin/configuration.nix
   ];
@@ -12,7 +14,7 @@
     pkgs.slack
   ];
 
-  homebrew.casks = [ "granola" ];
+  homebrew.casks = ["granola"];
 
   # Oneleet's agent checks the firewall (below) and the screen lock. Oneleet
   # itself is installed from its own .pkg: it is in neither nixpkgs nor

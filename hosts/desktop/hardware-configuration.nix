@@ -6,9 +6,7 @@
   lib,
   modulesPath,
   ...
-}:
-
-{
+}: {
   imports = [
     (modulesPath + "/installer/scan/not-detected.nix")
   ];
@@ -23,12 +21,11 @@
         "usb_storage"
         "sd_mod"
       ];
-      kernelModules = [ ];
-      luks.devices."luks-1bf36c22-8c79-4346-893b-4c73873f9136".device =
-        "/dev/disk/by-uuid/1bf36c22-8c79-4346-893b-4c73873f9136";
+      kernelModules = [];
+      luks.devices."luks-1bf36c22-8c79-4346-893b-4c73873f9136".device = "/dev/disk/by-uuid/1bf36c22-8c79-4346-893b-4c73873f9136";
     };
-    kernelModules = [ "kvm-amd" ];
-    extraModulePackages = [ ];
+    kernelModules = ["kvm-amd"];
+    extraModulePackages = [];
   };
 
   fileSystems."/" = {
@@ -45,7 +42,7 @@
     ];
   };
 
-  swapDevices = [ ];
+  swapDevices = [];
 
   # Enables DHCP on each ethernet and wireless interface. In case of scripted networking
   # (the default) this is the recommended approach. When using systemd-networkd it's

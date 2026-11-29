@@ -1,0 +1,85 @@
+alias v="nvim"
+alias c="clear"
+
+# Git
+
+alias ga="git add"
+alias gua="git restore --staged"
+
+alias gcm="git commit --message"
+alias gca="git commit --amend --no-edit"
+
+alias gundo="git checkout --"
+
+alias Gs="git status"
+alias gss="git status --short"
+
+alias gl="git log"
+alias gls="git log --stat"
+alias glo="git log --pretty=oneline"
+alias glG="git log --oneline --decorate --graph --all"
+
+alias gb="git branch"
+alias gcout="git checkout"
+alias gcb="git checkout -b"
+alias gbdelete="git branch -d"
+alias gbdeleteFORCE="git branch -D"
+
+alias gwa="git worktree add"
+
+function gwr
+    set -l branch (git -C $argv[1] branch --show-current)
+    git worktree remove $argv
+    and begin
+        test -n "$branch"
+        and git branch -d $branch
+    end
+end
+
+# Cargo
+function crun
+    cargo build $argv
+    and begin
+        ~/.local/bin/cargo-notify 0 run
+        cargo run $argv
+    end
+    or ~/.local/bin/cargo-notify $status run
+end
+
+function ccheck
+    cargo check $argv
+    ~/.local/bin/cargo-notify $status check
+end
+
+function ccheckall
+    cargo check --workspace --all-targets $argv
+    ~/.local/bin/cargo-notify $status check-all
+end
+
+function cbuild
+    cargo build $argv
+    ~/.local/bin/cargo-notify $status build
+end
+
+function ctest
+    cargo test $argv
+    ~/.local/bin/cargo-notify $status test
+end
+
+# Nix
+switch (uname)
+    case Darwin
+        alias rebuild='sudo darwin-rebuild switch'
+    case '*'
+        alias rebuild='sudo nixos-rebuild switch'
+end
+alias collect='sudo nix-collect-garbage -d'
+
+# Work
+alias openpr='gh pr create --assignee "lorenzolfm" --title'
+
+alias dm="diesel migration"
+
+# eza
+alias la='eza -la --header'
+alias ll='eza --icons'

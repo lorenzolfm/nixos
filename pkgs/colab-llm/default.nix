@@ -14,7 +14,7 @@ python3Packages.buildPythonApplication {
 
   src = lib.cleanSource ./.;
 
-  build-system = with python3Packages; [ hatchling ];
+  build-system = with python3Packages; [hatchling];
 
   postInstall = ''
     mkdir -p "$out/share/colab-llm/engines"
@@ -50,7 +50,7 @@ python3Packages.buildPythonApplication {
     ruff
     shellcheck
   ];
-  enabledTestPaths = [ "tests" ];
+  enabledTestPaths = ["tests"];
 
   postCheck = ''
     shellcheck engines/*.sh

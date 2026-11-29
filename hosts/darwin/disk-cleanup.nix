@@ -12,14 +12,12 @@
   lib,
   pkgs,
   ...
-}:
-let
+}: let
   user = config.system.primaryUser;
   package = pkgs.callPackage ../../pkgs/disk-cleanup {
     nix = config.nix.package;
   };
-in
-{
+in {
   launchd.daemons.disk-cleanup.serviceConfig = {
     ProgramArguments = [
       "${lib.getExe package}"
@@ -27,7 +25,7 @@ in
       user
     ];
     # Hourly at :17; launchd coalesces missed runs when the Mac wakes from sleep.
-    StartCalendarInterval = [ { Minute = 17; } ];
+    StartCalendarInterval = [{Minute = 17;}];
     LowPriorityIO = true;
     LowPriorityBackgroundIO = true;
     Nice = 10;

@@ -1,3 +1,9 @@
 /result
 __pycache__/
 /pkgs/disk-cleanup/target
+/result-*
+
+# Written into the main worktree through the live links in hosts/common/home.nix.
+/home/.agents/skills/synced/
+/home/.agents/skills/.trash/
+/home/.claude/settings.json.bak
