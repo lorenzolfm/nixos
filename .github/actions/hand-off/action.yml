@@ -11,6 +11,12 @@ inputs:
   verified:
     description: The verification step's outcome.
     required: true
+  paths:
+    description: >
+      The pathspecs the update may change, separated by spaces. Only these are staged, so a stray
+      file the update wrote elsewhere stays out of the patch. The update ran upstream code, which
+      could have edited this action too, so the job that applies the patch checks the paths again.
+    required: true
 
 outputs:
   changed:
@@ -26,8 +32,10 @@ runs:
         OUT: ${{ runner.temp }}/${{ inputs.name }}
         VERIFIED: ${{ inputs.verified }}
         RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        PATHS: ${{ inputs.paths }}
       run: |
-        git add --all
+        read -ra paths <<< "$PATHS"
+        git add --all -- "${paths[@]}"
         if git diff --cached --quiet; then exit 0; fi
         mkdir -p "$OUT"
         git diff --cached --binary > "$OUT/update.patch"

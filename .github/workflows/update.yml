@@ -5,6 +5,11 @@
 # access and hands a patch to the job that opens the pull request. A pull request opened with the
 # workflow's token does not trigger CI, so each bump runs its own verification, reports it in the
 # pull request, and opens it as a draft when it fails.
+#
+# That code ran with the checkout writable, so it could have edited any file in it: a host's
+# configuration, say, which would then ride along in a pull request whose body lists only the pins.
+# The job that opens the pull request therefore refuses a patch that touches anything outside the
+# paths its update owns, below.
 
 name: Update
 
@@ -15,6 +20,11 @@ on:
 
 permissions:
   contents: read
+
+# The pathspecs each update may change, separated by spaces.
+env:
+  NVIM_PLUGINS_PATHS: home/.config/nvim/lazy-lock.json
+  SKILLS_PATHS: home/.agents
 
 jobs:
   nvim-plugins:
@@ -49,6 +59,7 @@ jobs:
         with:
           name: nvim-plugins
           verified: ${{ steps.update.outcome == 'success' && steps.verify.outcome || 'failure' }}
+          paths: ${{ env.NVIM_PLUGINS_PATHS }}
 
   skills:
     name: bump skills
@@ -76,7 +87,7 @@ jobs:
           nix develop .#skills --command npx --yes skills@1.9.1 update --global --yes | tee "$RUNNER_TEMP/skills.log"
           { echo '```'; sed 's/\x1b\[[0-9;]*[A-Za-z]//g' "$RUNNER_TEMP/skills.log" | tr -d '\r'; echo '```'; } > "$RUNNER_TEMP/body.md"
           # A flake sees only the files git tracks, and an update can add files.
-          git add --all home/.agents
+          git add --all -- "$SKILLS_PATHS"
       - name: Check the installed skills against the lock file
         id: verify
         continue-on-error: true
@@ -86,6 +97,7 @@ jobs:
         with:
           name: skills
           verified: ${{ steps.verify.outcome }}
+          paths: ${{ env.SKILLS_PATHS }}
 
   pull-request:
     name: open the ${{ matrix.update }} pull request
@@ -102,8 +114,10 @@ jobs:
         include:
           - update: nvim-plugins
             title: "chore(nvim): update plugins"
+            paths: NVIM_PLUGINS_PATHS
           - update: skills
             title: "chore(skills): update skills"
+            paths: SKILLS_PATHS
     env:
       CHANGED: ${{ needs[matrix.update].outputs.changed == 'true' }}
     steps:
@@ -117,7 +131,19 @@ jobs:
           name: ${{ matrix.update }}
           path: ${{ runner.temp }}/update
       - if: env.CHANGED == 'true'
-        run: git apply "$RUNNER_TEMP/update/update.patch"
+        name: Apply the patch, if it stays within the update's paths
+        env:
+          ALLOWED: ${{ env[matrix.paths] }}
+        run: |
+          git apply "$RUNNER_TEMP/update/update.patch"
+          git add --all
+          read -ra allowed <<< "$ALLOWED"
+          outside=$(git diff --cached --name-only --no-renames -- . "${allowed[@]/#/:(exclude)}")
+          if [ -n "$outside" ]; then
+            echo "::error::The patch changes files outside $ALLOWED, so no pull request was opened."
+            echo "$outside"
+            exit 1
+          fi
       - if: env.CHANGED == 'true'
         uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
         with:

@@ -24,6 +24,12 @@ ones. Between switches nothing checks; `git -C ~/.config/nixos/main status` show
 A new file under `home/` is not linked until it is covered by an entry in `home-links.nix`. The
 `home-links` check enforces this.
 
+Keep secrets out of every tracked file under `home/`, committed or not. A `rebuild` copies the
+working tree of `main`, uncommitted edits to tracked files included, into the Nix store, which
+every user on the machine can read. So a token a tool writes into, say, `.claude/settings.json`
+lands there until the next garbage collection. Untracked files are not copied, and files outside
+the linked entries, such as `~/.codex/auth.json`, never reach `home/`.
+
 ## Checks
 
 `nix fmt` formats everything, and `nix flake check` runs the gates in `checks.nix`. CI

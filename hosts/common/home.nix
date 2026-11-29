@@ -13,6 +13,48 @@
 # in the way, removes the links an entry no longer names, and does both the same
 # way on NixOS and nix-darwin.
 {
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  user = "lorenzo";
+  inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
+  repo = "${config.users.users.${user}.home}/.config/nixos/main";
+  checkout = "${repo}/home";
+  git = "${lib.getExe pkgs.git} --no-optional-locks -C ${lib.escapeShellArg checkout}";
+
+  # Tools rewrite their files through the links. A warning, not a failure:
+  # lazy.nvim rewrites lazy-lock.json routinely. The system's activation prints
+  # it, not Home Manager's: on NixOS that runs in a systemd unit, whose output
+  # reaches the journal but not the terminal running the switch. It runs as the
+  # user, since git run as root would read the user's repository config, and
+  # stays quiet when the checkout is missing, which checkCheckout reports.
+  reportDrift = pkgs.writeShellScript "report-home-drift" ''
+    dirty=$(${git} status --porcelain -- . 2>/dev/null) || exit 0
+    if [ -n "$dirty" ]; then
+      echo "warning: these live files under ${checkout} differ from main's last commit, and no gate has checked them" >&2
+      echo "(nix flake check ${repo} checks the tracked ones):" >&2
+      echo "$dirty" >&2
+    fi
+  '';
+  asUser =
+    if isDarwin
+    then "/usr/bin/sudo -u ${user} --set-home"
+    else "${pkgs.util-linux}/bin/runuser -u ${user} -- ${pkgs.coreutils}/bin/env HOME=${lib.escapeShellArg config.users.users.${user}.home}";
+  driftText = "${asUser} ${reportDrift} || true";
+in {
+  # NIXOS_ACTION is unset when the activation runs at boot, where nobody reads it.
+  system.activationScripts.homeDrift = lib.mkIf isLinux ''
+    if [ -n "''${NIXOS_ACTION-}" ]; then
+      ${driftText}
+    fi
+  '';
+  # After Home Manager's own step, which nix-darwin runs here too.
+  system.activationScripts.postActivation = lib.mkIf isDarwin {
+    text = lib.mkAfter driftText;
+  };
+
   home-manager = {
     useGlobalPkgs = true;
     useUserPackages = true;
@@ -20,28 +62,23 @@
     # this instead of failing the switch.
     backupFileExtension = "pre-home-manager";
 
-    users.lorenzo = {
+    users.${user} = {
       config,
       lib,
-      pkgs,
       ...
     }: let
       links = import ./home-links.nix;
-      inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
       linked =
         links.common
         ++ lib.optionals isLinux links.linux
         ++ lib.optionals isDarwin links.darwin;
 
-      repo = "${config.home.homeDirectory}/.config/nixos/main";
-      checkout = "${repo}/home";
       # What a bare `rebuild` reads the flake from: a link made by hand on each
       # host, which must lead to the checkout the links point at.
       flakeLink =
         if isDarwin
         then "/etc/nix-darwin"
         else "/etc/nixos";
-      git = "${lib.getExe pkgs.git} --no-optional-locks -C ${lib.escapeShellArg checkout}";
       link = path: {
         name = path;
         value.source = config.lib.file.mkOutOfStoreSymlink "${checkout}/${path}";
@@ -84,15 +121,6 @@
           if [ "$flake" != "$root" ]; then
             echo "home-manager: ${flakeLink} leads to $flake, not $root. Nothing was linked." >&2
             exit 1
-          fi
-
-          # Tools rewrite their files through the links. A warning, not a
-          # failure: lazy.nvim rewrites lazy-lock.json routinely.
-          dirty=$(${git} status --porcelain -- .)
-          if [ -n "$dirty" ]; then
-            echo "home-manager: these live files differ from main's last commit, and no gate has checked them" >&2
-            echo "(nix flake check ${repo} checks the tracked ones):" >&2
-            echo "$dirty" >&2
           fi
         '';
       };
