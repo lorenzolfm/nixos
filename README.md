@@ -15,6 +15,12 @@ so an edit there takes effect without a rebuild, and tools that rewrite their ow
 (lazy.nvim, wt, Claude Code, the skills CLI) keep working. An edit made in another worktree takes
 effect once it is merged and pulled into `main`.
 
+The switch fails, linking nothing, when the checkout is missing an entry, is not on `main`, or is
+not where `/etc/nixos` (`/etc/nix-darwin` on the Macs) leads. It warns when files under `home/`
+differ from the last commit: what a tool rewrote there is live but unchecked until
+`nix flake check ~/.config/nixos/main` runs, which sees changes to tracked files but not untracked
+ones. Between switches nothing checks; `git -C ~/.config/nixos/main status` shows the drift.
+
 A new file under `home/` is not linked until it is covered by an entry in `home-links.nix`. The
 `home-links` check enforces this.
 

@@ -17,6 +17,13 @@
   # Both are O(n^2) over the entries, a few dozen.
   repeated = lib.filter (path: lib.count (other: other == path) linked > 1) (lib.unique linked);
   nested = lib.filter (path: lib.any (other: lib.hasPrefix "${other}/" path) linked) linked;
+  # Nix normalises a path before pathExists sees it, so ".", "..", "../hosts",
+  # "a/./b", "a//b" and "a/" would all pass as entries in home/.
+  malformed = lib.filter (path:
+    builtins.match "[^/]+(/[^/]+)*" path
+    == null
+    || lib.any (part: part == "." || part == "..") (lib.splitString "/" path))
+  linked;
 
   # Every JSON file Home Manager links. The installed skills are upstream's.
   jsonFiles = lib.filter (file: lib.hasSuffix ".json" file && !lib.hasPrefix ".agents/skills/" file) homeFiles;
@@ -47,6 +54,7 @@ in
       failed=
       ${lib.concatMapStrings (file: fail "home/${file} is not linked into $HOME. Add it, or a directory above it, to hosts/common/home-links.nix.")
         (lib.filter (file: !isLinked file) homeFiles)}
+      ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix lists '${path}', which is not a plain relative path.") malformed}
       ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix links ${path}, which is not in home/.")
         (lib.filter (path: !builtins.pathExists (./home + "/${path}")) linked)}
       ${lib.concatMapStrings (path: fail "hosts/common/home-links.nix lists ${path} more than once.") repeated}

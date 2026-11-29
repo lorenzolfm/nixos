@@ -1,10 +1,12 @@
 # What ./home.nix links into $HOME, as paths relative to both $HOME and the
-# repository's home/. A directory is linked whole, so whatever a tool writes
-# into it lands in the checkout.
+# repository's home/, with no leading or trailing "/" and no "." or "..". A
+# directory is linked whole, so whatever a tool writes into it lands in the
+# checkout.
 #
 # Unlike Stow, nothing under home/ is linked unless it is listed here. The
-# `home-links` check in flake.nix fails when a file under home/ is not covered
-# by an entry, or an entry names a path that does not exist.
+# `home-links` check in checks.nix fails when a file under home/ is not covered
+# by an entry, or an entry is malformed, repeated, inside another, or names a
+# path that does not exist.
 {
   common = [
     # The skills CLI writes the lock file and the installed skills here.
