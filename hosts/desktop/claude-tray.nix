@@ -3,22 +3,19 @@
   pkgs,
   claude-tray,
   ...
-}:
-
-let
+}: let
   package = claude-tray.packages.${pkgs.stdenv.hostPlatform.system}.default;
-in
-{
-  environment.systemPackages = [ package ];
+in {
+  environment.systemPackages = [package];
 
   systemd.user.services.claude-tray = {
     description = "Claude Code session tray applet";
-    documentation = [ "https://github.com/lorenzolfm/claude-tray" ];
+    documentation = ["https://github.com/lorenzolfm/claude-tray"];
 
-    requires = [ "dbus.socket" ];
-    after = [ "dbus.socket" ];
+    requires = ["dbus.socket"];
+    after = ["dbus.socket"];
 
-    wantedBy = [ "default.target" ];
+    wantedBy = ["default.target"];
 
     environment.PATH = lib.mkForce (
       lib.concatStringsSep ":" [

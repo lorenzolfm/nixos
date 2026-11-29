@@ -9,15 +9,13 @@
   lib,
   pkgs,
   ...
-}:
-let
+}: let
   user = "lorenzo";
   home = "/home/${user}";
   package = pkgs.callPackage ../../pkgs/disk-cleanup {
     nix = config.nix.package;
   };
-in
-{
+in {
   systemd = {
     # Pre-provision a persistent root-owned lockfile directory with a group-readable
     # lockfile so root systemd runs, manual `sudo disk-cleanup`, and manual user runs
@@ -64,7 +62,7 @@ in
 
     timers.disk-cleanup = {
       description = "Check disk usage hourly and clean safe Nix and Rust artifacts";
-      wantedBy = [ "timers.target" ];
+      wantedBy = ["timers.target"];
       timerConfig = {
         # Off-peak minute: :00/:30 are crowded and oss-board runs at :07.
         OnCalendar = "*-*-* *:17:00";

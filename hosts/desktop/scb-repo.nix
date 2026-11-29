@@ -1,6 +1,4 @@
-{ pkgs, ... }:
-
-{
+{pkgs, ...}: {
   services.borgbackup.repos.lnd-scb = {
     path = "/var/lib/borg/lnd-scb";
     authorizedKeys = [

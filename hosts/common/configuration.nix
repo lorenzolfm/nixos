@@ -5,16 +5,16 @@
   rust-overlay,
   wt,
   ...
-}:
-{
+}: {
   imports = [
     ./claude-ps.nix
     ./disk-cleanup.nix
+    ./home.nix
     ./lune.nix
   ];
 
   nixpkgs.config.allowUnfree = true;
-  nixpkgs.overlays = [ rust-overlay.overlays.default ];
+  nixpkgs.overlays = [rust-overlay.overlays.default];
 
   nix.settings = {
     experimental-features = [
@@ -58,7 +58,7 @@
     diesel-cli
     direnv
     discord
-    (callPackage ../../pkgs/ephyra-cli { })
+    (callPackage ../../pkgs/ephyra-cli {})
     eza
     gh
     # A real git ahead of /usr/bin/git on macOS. That one is Apple's xcrun shim,
@@ -66,7 +66,11 @@
     # which has no git, so it fails with "tool 'git' not found".
     git
     # nixpkgs only builds ghostty on Linux; macOS gets the upstream signed app.
-    (if stdenv.hostPlatform.isDarwin then ghostty-bin else ghostty)
+    (
+      if stdenv.hostPlatform.isDarwin
+      then ghostty-bin
+      else ghostty
+    )
     gnupg
     google-chrome
     jq
@@ -87,10 +91,9 @@
     rust-script
     sql-formatter
     starship
-    stow
     svelte-language-server
     tailscale
-    (callPackage ../../pkgs/terminal-browser { })
+    (callPackage ../../pkgs/terminal-browser {})
     tree-sitter
     typescript-language-server
     vscode-langservers-extracted

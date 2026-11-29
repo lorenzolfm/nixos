@@ -1,8 +1,10 @@
 # Shared by every Mac (macbook, work-macbook). What only one Mac has goes in
 # that host's configuration.nix, together with its networking names.
-{ config, pkgs, ... }:
-
 {
+  config,
+  pkgs,
+  ...
+}: {
   imports = [
     ../common/configuration.nix
     ./disk-cleanup.nix
@@ -51,7 +53,7 @@
       "/usr/bin/hidutil"
       "property"
       "--set"
-      (builtins.toJSON { UserKeyMapping = config.system.keyboard.userKeyMapping; })
+      (builtins.toJSON {UserKeyMapping = config.system.keyboard.userKeyMapping;})
     ];
     RunAtLoad = true;
   };
@@ -69,8 +71,8 @@
       # user@hostname. hiPrio wins over the plain git from common.
       (lib.hiPrio (symlinkJoin {
         name = "git-etc-gitconfig";
-        paths = [ git ];
-        nativeBuildInputs = [ makeWrapper ];
+        paths = [git];
+        nativeBuildInputs = [makeWrapper];
         postBuild = ''
           wrapProgram $out/bin/git --set-default GIT_CONFIG_SYSTEM /etc/gitconfig
         '';
@@ -125,9 +127,12 @@
   };
 
   users = {
-    knownUsers = [ "lorenzo" ];
+    knownUsers = ["lorenzo"];
     users.lorenzo = {
       uid = 501;
+      # Home Manager takes the home directory from here, and nix-darwin has no
+      # default for it.
+      home = "/Users/lorenzo";
       shell = pkgs.fish;
     };
   };

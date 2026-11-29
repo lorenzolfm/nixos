@@ -19,10 +19,9 @@
   lib,
   pkgs,
   ...
-}:
-let
+}: let
   inherit (pkgs.stdenv.hostPlatform) system isDarwin;
-  systems = [ system ] ++ lib.optional isDarwin "aarch64-linux";
+  systems = [system] ++ lib.optional isDarwin "aarch64-linux";
 
   # Nothing secret in here: attic reads the token from the sops file at run
   # time, so the token never reaches the store or ~/.config. The wrapper points
@@ -35,8 +34,7 @@ let
     endpoint = "https://attic.tail174781.ts.net/"
     token-file = "${config.sops.secrets."attic-push-token".path}"
   '';
-in
-{
+in {
   # Push token, sub `desktop`, pull+push on `main` only, the same token on both
   # machines (each host's secrets.yaml). It lasts a year; the rotation is
   # tracked in lorenzolfm/homelab#431.

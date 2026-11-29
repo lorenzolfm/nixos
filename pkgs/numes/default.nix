@@ -6,7 +6,6 @@
   makeWrapper,
   versionCheckHook,
 }:
-
 # Replaces `curl -fsSL https://numes.ai/install | sh`. The installer fetches
 # this same tarball, checks it against the release SHA256SUMS (the hash below
 # is that entry), then runs `numes install` to copy itself into a
@@ -43,15 +42,15 @@ stdenvNoCC.mkDerivation (finalAttrs: {
   '';
 
   doInstallCheck = true;
-  nativeInstallCheckInputs = [ versionCheckHook ];
+  nativeInstallCheckInputs = [versionCheckHook];
   versionCheckProgramArg = "version";
 
   meta = {
     description = "Numes command line: coding agents on Numes models and inference providers";
     homepage = "https://numes.ai";
     license = lib.licenses.unfree;
-    sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
-    platforms = [ "x86_64-linux" ];
+    sourceProvenance = [lib.sourceTypes.binaryNativeCode];
+    platforms = ["x86_64-linux"];
     mainProgram = "numes";
   };
 })

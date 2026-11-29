@@ -15,8 +15,7 @@
   claude-code,
   oss-board,
   ...
-}:
-let
+}: let
   package = oss-board.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
   user = "lorenzo";
@@ -30,19 +29,19 @@ let
   # systemd services get a minimal PATH -- /run/current-system/sw/bin is NOT on
   # it. Every binary the run shells out to must be listed here explicitly, or
   # the model passes fail open and the board silently degrades to ranking order.
-  runtimeDeps = [
-    claude-code.packages.${pkgs.stdenv.hostPlatform.system}.claude-code
-  ]
-  ++ (with pkgs; [
-    gh
-    # git reads your local clone for unshipped branches and the footprint.
-    git
-    coreutils
-    openssh
-    cacert
-  ]);
-in
-{
+  runtimeDeps =
+    [
+      claude-code.packages.${pkgs.stdenv.hostPlatform.system}.claude-code
+    ]
+    ++ (with pkgs; [
+      gh
+      # git reads your local clone for unshipped branches and the footprint.
+      git
+      coreutils
+      openssh
+      cacert
+    ]);
+in {
   sops.secrets = {
     # Read-only GitHub token: a CLASSIC PAT whose only scope is `read:project`.
     # With no `repo` or `public_repo` scope it can read public repositories and
@@ -69,8 +68,8 @@ in
 
   systemd.services.oss-board = {
     description = "Refresh the Floresta triage board";
-    after = [ "network-online.target" ];
-    wants = [ "network-online.target" ];
+    after = ["network-online.target"];
+    wants = ["network-online.target"];
 
     # The timer owns when this runs. Without this, a rebuild that changes the
     # unit stops an in-flight scan and restarts it -- and since it is oneshot,
@@ -143,7 +142,7 @@ in
 
   systemd.timers.oss-board = {
     description = "Refresh the Floresta triage board hourly";
-    wantedBy = [ "timers.target" ];
+    wantedBy = ["timers.target"];
     timerConfig = {
       # Hourly for the board. The DM is not a timer concern: the run sends it on
       # the first run at or after the slot in config::DM_SLOTS (08:07). Off-peak

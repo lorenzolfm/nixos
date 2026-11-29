@@ -6,8 +6,7 @@
   config,
   pkgs,
   ...
-}:
-{
+}: {
   environment.systemPackages = [
     (pkgs.callPackage ../../pkgs/disk-cleanup {
       nix = config.nix.package;

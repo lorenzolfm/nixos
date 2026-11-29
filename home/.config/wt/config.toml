@@ -1,0 +1,8 @@
+[repos."github.com/lorenzolfm/despesas"]
+link = [
+    ".claude/settings.local.json",
+    ".env",
+    ".sync",
+    "frontend/.env",
+    "frontend/fixtures",
+]
