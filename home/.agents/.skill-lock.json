@@ -6,9 +6,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/vercel-labs/agent-skills.git",
       "skillPath": "skills/web-design-guidelines/SKILL.md",
-      "skillFolderHash": "3116f3e62dbd02b44a598b1aa690d2a8938e8f89",
+      "skillFolderHash": "8ff770c9b25b9fdb5a97503fc98d86b723813031",
       "installedAt": "2026-03-11T09:25:37.155Z",
-      "updatedAt": "2026-03-11T09:25:37.155Z"
+      "updatedAt": "2026-11-30T22:20:28.550Z",
+      "commit": "5a37a6329fbad3666c3207392a6a7c0110e92efb"
     },
     "find-skills": {
       "source": "vercel-labs/skills",
@@ -160,9 +161,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/setup-matt-pocock-skills/SKILL.md",
-      "skillFolderHash": "b644b684781fd5baae57f6be000a180a4d4448d7",
+      "skillFolderHash": "edea9f8e67fbcf585ec0f84af6bc9b9f2eadd83f",
       "installedAt": "2026-07-09T18:52:03.979Z",
-      "updatedAt": "2026-10-29T14:26:11.876Z"
+      "updatedAt": "2026-11-30T22:20:28.803Z",
+      "commit": "adadb05629fd2a12717e1db6b4aa698116b6c3c9"
     },
     "teach": {
       "source": "mattpocock/skills",
@@ -187,9 +189,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/mattpocock/skills.git",
       "skillPath": "skills/engineering/to-tickets/SKILL.md",
-      "skillFolderHash": "2dee20ad722a31c04ededf9f2d83842473573045",
+      "skillFolderHash": "bf9012dd0781987ec693a52e3820f0dffc954824",
       "installedAt": "2026-07-09T18:52:03.979Z",
-      "updatedAt": "2026-10-29T14:26:14.323Z"
+      "updatedAt": "2026-11-30T22:20:28.933Z",
+      "commit": "adadb05629fd2a12717e1db6b4aa698116b6c3c9"
     },
     "triage": {
       "source": "mattpocock/skills",
@@ -278,9 +281,10 @@
       "sourceType": "github",
       "sourceUrl": "https://github.com/addyosmani/agent-skills.git",
       "skillPath": "skills/security-and-hardening/SKILL.md",
-      "skillFolderHash": "165116cd1e9e99c64e4015f7257bdd130545e244",
+      "skillFolderHash": "9aa16796040a4553100b41a130e1b55e31f1d1ef",
       "installedAt": "2026-11-04T23:53:07.561Z",
-      "updatedAt": "2026-11-14T15:28:58.367Z"
+      "updatedAt": "2026-11-30T22:20:43.092Z",
+      "commit": "e997ac5b9a74eab332d5e9793bb38a38c8cfdd74"
     },
     "security-audit": {
       "source": "cloudflare/security-audit-skill",
@@ -306,11 +310,11 @@
       "source": "cursor/plugins",
       "sourceType": "github",
       "sourceUrl": "https://github.com/cursor/plugins.git",
-      "commit": "35a90942a7f02e1ebbc2443643179815f2147954",
+      "commit": "eb55343ae3a4756eb49fee9367d1e870992414b4",
       "skillPath": "harness/pstack/claude-code/skills/statechart/SKILL.md",
-      "skillFolderHash": "e7f097e74b3297b2fbb2707be7d8e336e0df8b7c",
+      "skillFolderHash": "19803d3f11ca9655b4b8ae0bc1a98df4fa0c52d4",
       "installedAt": "2026-11-18T13:43:33.414Z",
-      "updatedAt": "2026-11-18T13:43:33.414Z"
+      "updatedAt": "2026-11-30T22:20:42.896Z"
     },
     "socratic-tutor": {
       "source": "janestreet/agent_skills",
