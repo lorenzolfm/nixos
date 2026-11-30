@@ -76,10 +76,6 @@ in
         ${./home/.config/waybar/config.jsonc}
     '';
 
-    zellij = gate "zellij" [pkgs.zellij] ''
-      zellij --config ${./home/.config/zellij/config.kdl} setup --check
-    '';
-
     # Every installed skill is one the lock file pins, byte for byte: the lock records
     # each skill's git tree hash, so a local edit, which `skills update` would silently
     # overwrite, changes the hash.

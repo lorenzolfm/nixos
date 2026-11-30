@@ -13,10 +13,7 @@
     };
     shellcheck = {
       enable = true;
-      includes = [
-        "*.sh"
-        "home/.local/bin/cargo-notify"
-      ];
+      includes = ["*.sh"];
     };
     stylua = {
       enable = true;

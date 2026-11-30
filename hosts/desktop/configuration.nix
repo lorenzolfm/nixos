@@ -7,8 +7,6 @@
     ./backup.nix
     ./disk-cleanup.nix
     ./scb-repo.nix
-    ./claude-tray.nix
-    ./claude-nav.nix
     ./oss-board.nix
     ./numes.nix
     ./rgb.nix
@@ -107,7 +105,7 @@
       freeSwapThreshold = 10;
       extraArgs = [
         "--avoid"
-        "(^systemd|Hyprland|gnome-shell|gnome-keyring|^gdm|pipewire|wireplumber|dbus-broker|dconf|xdg-|at-spi|gvfsd|swaync|waybar|portal|sshd|tailscaled|NetworkManager|zellij)"
+        "(^systemd|Hyprland|gnome-shell|gnome-keyring|^gdm|pipewire|wireplumber|dbus-broker|dconf|xdg-|at-spi|gvfsd|swaync|waybar|portal|sshd|tailscaled|NetworkManager)"
         "--prefer"
         "(chrome|rust-analyzer)"
       ];

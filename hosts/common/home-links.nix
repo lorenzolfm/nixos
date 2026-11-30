@@ -15,7 +15,6 @@
     # Claude Code rewrites this file, which is why every link is live.
     ".claude/settings.json"
     ".claude/skills"
-    ".claude/statusline.sh"
     ".claude/themes/gruvbox.json"
     ".codex/config.toml"
     ".config/atuin/config.toml"
@@ -31,10 +30,7 @@
     ".config/starship.toml"
     # wt rewrites config.toml.
     ".config/wt"
-    ".config/zellij/config.kdl"
     ".gemini/config/config.json"
-    ".local/bin/cargo-notify"
-    ".local/share/icons/notifications"
     ".pi/agent/settings.json"
     "wallpapers"
   ];

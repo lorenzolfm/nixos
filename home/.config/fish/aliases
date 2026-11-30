@@ -36,36 +36,6 @@ function gwr
     end
 end
 
-# Cargo
-function crun
-    cargo build $argv
-    and begin
-        ~/.local/bin/cargo-notify 0 run
-        cargo run $argv
-    end
-    or ~/.local/bin/cargo-notify $status run
-end
-
-function ccheck
-    cargo check $argv
-    ~/.local/bin/cargo-notify $status check
-end
-
-function ccheckall
-    cargo check --workspace --all-targets $argv
-    ~/.local/bin/cargo-notify $status check-all
-end
-
-function cbuild
-    cargo build $argv
-    ~/.local/bin/cargo-notify $status build
-end
-
-function ctest
-    cargo test $argv
-    ~/.local/bin/cargo-notify $status test
-end
-
 # Nix
 switch (uname)
     case Darwin
