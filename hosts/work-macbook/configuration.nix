@@ -12,6 +12,8 @@
   environment.systemPackages = [
     pkgs.awscli2
     pkgs.slack
+    pkgs.uv
+    pkgs.agent-browser
   ];
 
   homebrew.casks = ["granola"];
