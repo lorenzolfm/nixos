@@ -7,7 +7,6 @@
   ...
 }: {
   imports = [
-    ./claude-ps.nix
     ./disk-cleanup.nix
     ./home.nix
     ./lune.nix
@@ -100,7 +99,6 @@
     wt.packages.${pkgs.stdenv.hostPlatform.system}.default
     yaml-language-server
     yamlfmt
-    zellij
     zoxide
   ];
 

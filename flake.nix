@@ -51,21 +51,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.rust-overlay.follows = "rust-overlay";
     };
-    claude-tray = {
-      url = "github:lorenzolfm/claude-tray";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
-    claude-ps = {
-      url = "github:lorenzolfm/claude-ps";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
-    claude-nav = {
-      url = "github:lorenzolfm/claude-nav";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
     # Follows main; `nix flake update lune` to upgrade.
     lune = {
       url = "github:lorenzolfm/lune";
@@ -92,9 +77,6 @@
     sops-nix,
     llm-agents,
     wt,
-    claude-tray,
-    claude-ps,
-    claude-nav,
     lune,
     oss-board,
     ...
@@ -128,9 +110,6 @@
           rust-overlay
           llm-agents
           wt
-          claude-tray
-          claude-ps
-          claude-nav
           lune
           oss-board
           ;
@@ -152,7 +131,6 @@
               rust-overlay
               llm-agents
               wt
-              claude-ps
               lune
               ;
           };

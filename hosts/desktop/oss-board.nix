@@ -6,8 +6,7 @@
 #
 # Import from hosts/desktop/configuration.nix:
 #   imports = [ ./oss-board.nix ];
-# `claude-code` and `oss-board` arrive via specialArgs in flake.nix, the same way
-# claude-tray.nix and claude-ps.nix receive theirs.
+# `claude-code` and `oss-board` arrive via specialArgs in flake.nix.
 {
   config,
   pkgs,
