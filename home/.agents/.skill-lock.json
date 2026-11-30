@@ -311,6 +311,16 @@
       "skillFolderHash": "e7f097e74b3297b2fbb2707be7d8e336e0df8b7c",
       "installedAt": "2026-11-18T13:43:33.414Z",
       "updatedAt": "2026-11-18T13:43:33.414Z"
+    },
+    "socratic-tutor": {
+      "source": "janestreet/agent_skills",
+      "sourceType": "github",
+      "sourceUrl": "https://github.com/janestreet/agent_skills.git",
+      "commit": "469868f4489cbdbe178c775a0af05bb6bef63689",
+      "skillPath": "socratic-tutor/SKILL.md",
+      "skillFolderHash": "13f2666c7b404ce5a0a4b93a3613b99e415a48bc",
+      "installedAt": "2026-11-30T10:10:14.222Z",
+      "updatedAt": "2026-11-30T10:10:14.222Z"
     }
   },
   "dismissed": {
