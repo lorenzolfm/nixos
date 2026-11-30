@@ -58,8 +58,10 @@ in {
   home-manager = {
     useGlobalPkgs = true;
     useUserPackages = true;
-    # A file already in the way, such as a leftover Stow link, is renamed to
-    # this instead of failing the switch.
+    # A regular file or directory already in the way is renamed to this instead
+    # of failing the switch. A symlink in the way is never renamed: one to a
+    # file with the same content is replaced, any other fails the switch, so a
+    # foreign link (to a directory, say) has to be removed by hand.
     backupFileExtension = "pre-home-manager";
 
     users.${user} = {
