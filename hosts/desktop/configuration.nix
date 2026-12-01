@@ -148,13 +148,29 @@
       };
     };
 
-    # Port 22 is only open on tailscale0 (see networking.firewall above), so
-    # reaching sshd already requires being on the tailnet. Keys-only on top of
-    # that means a tailnet device alone is not enough to log in. The physical
-    # console stays available if a key is ever lost.
+    # sshd is reachable only over the tailnet (see networking.firewall above)
+    # and from the wired LAN (see networking.firewall.extraInputRules below).
+    # openFirewall is off because its default would open port 22 on every
+    # interface. Keys-only on top of that means being on either network is
+    # not enough to log in. The physical console stays available if a key is
+    # ever lost.
+    openssh.openFirewall = false;
     openssh.settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
+    };
+
+    # Publishes the box as nixos.local so LAN clients can reach it by name.
+    # openFirewall is off for the same reason as sshd; the wired-LAN rule
+    # below lets mDNS in.
+    avahi = {
+      enable = true;
+      openFirewall = false;
+      nssmdns4 = true;
+      settings.publish = {
+        disable-publishing = false;
+        publish-addresses = true;
+      };
     };
 
     fail2ban = {
@@ -179,12 +195,20 @@
     wantedBy = ["default.target"];
   };
 
+  # Wired LAN access: sshd and mDNS, only on the onboard NIC and only from
+  # the 10.0.0.0/8 LAN (the same range fail2ban trusts above).
+  networking.firewall.extraInputRules = ''
+    iifname "enp7s0" ip saddr 10.0.0.0/8 tcp dport 22 accept comment "ssh from the wired LAN"
+    iifname "enp7s0" ip saddr 10.0.0.0/8 udp dport 5353 accept comment "mDNS from the wired LAN"
+  '';
+
   users.users.lorenzo = {
     isNormalUser = true;
     description = "Lorenzo";
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/67UYdIgV7PwpayA/4Ogc7u84q8FQ5AKrLLRX7q3zT lorenzo@lorenzo-mac"
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC2msniVULYTITZN4q2LXHkN4AZV97ttv6hW507wuWB6 lorenzo@iphone-termius"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpDOjBNL1Xy1VTmKQ5prOuXqEVFBBAQYzmw09D7CUby lorenzo@work-macbook"
     ];
     extraGroups = [
       "networkmanager"
