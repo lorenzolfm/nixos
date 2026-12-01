@@ -9,6 +9,7 @@
     ../common/configuration.nix
     ./disk-cleanup.nix
     ./display-arrangement.nix
+    ./lune-tray.nix
   ];
 
   system = {
