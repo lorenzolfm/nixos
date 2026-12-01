@@ -69,10 +69,7 @@
       logRefusedConnections = true;
       interfaces = {
         tailscale0 = {
-          allowedTCPPorts = [
-            22
-            7473
-          ];
+          allowedTCPPorts = [7473];
         };
         "br-*" = {
           allowedTCPPorts = [8000];
@@ -148,13 +145,24 @@
       };
     };
 
-    # Port 22 is only open on tailscale0 (see networking.firewall above), so
-    # reaching sshd already requires being on the tailnet. Keys-only on top of
-    # that means a tailnet device alone is not enough to log in. The physical
-    # console stays available if a key is ever lost.
+    # sshd is reachable on every interface (LAN and tailnet), so keys-only is
+    # what keeps it closed. The physical console stays available if a key is
+    # ever lost.
+    openssh.openFirewall = true;
     openssh.settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
+    };
+
+    # Publishes the box as nixos.local so LAN clients can reach it by name.
+    # openFirewall (the default) opens UDP 5353 for mDNS.
+    avahi = {
+      enable = true;
+      nssmdns4 = true;
+      settings.publish = {
+        disable-publishing = false;
+        publish-addresses = true;
+      };
     };
 
     fail2ban = {
@@ -185,6 +193,7 @@
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/67UYdIgV7PwpayA/4Ogc7u84q8FQ5AKrLLRX7q3zT lorenzo@lorenzo-mac"
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIC2msniVULYTITZN4q2LXHkN4AZV97ttv6hW507wuWB6 lorenzo@iphone-termius"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpDOjBNL1Xy1VTmKQ5prOuXqEVFBBAQYzmw09D7CUby lorenzo@work-macbook"
     ];
     extraGroups = [
       "networkmanager"
