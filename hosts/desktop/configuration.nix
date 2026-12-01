@@ -69,7 +69,10 @@
       logRefusedConnections = true;
       interfaces = {
         tailscale0 = {
-          allowedTCPPorts = [7473];
+          allowedTCPPorts = [
+            22
+            7473
+          ];
         };
         "br-*" = {
           allowedTCPPorts = [8000];
@@ -145,19 +148,24 @@
       };
     };
 
-    # sshd is reachable on every interface (LAN and tailnet), so keys-only is
-    # what keeps it closed. The physical console stays available if a key is
+    # sshd is reachable only over the tailnet (see networking.firewall above)
+    # and from the wired LAN (see networking.firewall.extraInputRules below).
+    # openFirewall is off because its default would open port 22 on every
+    # interface. Keys-only on top of that means being on either network is
+    # not enough to log in. The physical console stays available if a key is
     # ever lost.
-    openssh.openFirewall = true;
+    openssh.openFirewall = false;
     openssh.settings = {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
     };
 
     # Publishes the box as nixos.local so LAN clients can reach it by name.
-    # openFirewall (the default) opens UDP 5353 for mDNS.
+    # openFirewall is off for the same reason as sshd; the wired-LAN rule
+    # below lets mDNS in.
     avahi = {
       enable = true;
+      openFirewall = false;
       nssmdns4 = true;
       settings.publish = {
         disable-publishing = false;
@@ -186,6 +194,13 @@
     overrideStrategy = "asDropin";
     wantedBy = ["default.target"];
   };
+
+  # Wired LAN access: sshd and mDNS, only on the onboard NIC and only from
+  # the 10.0.0.0/8 LAN (the same range fail2ban trusts above).
+  networking.firewall.extraInputRules = ''
+    iifname "enp7s0" ip saddr 10.0.0.0/8 tcp dport 22 accept comment "ssh from the wired LAN"
+    iifname "enp7s0" ip saddr 10.0.0.0/8 udp dport 5353 accept comment "mDNS from the wired LAN"
+  '';
 
   users.users.lorenzo = {
     isNormalUser = true;
