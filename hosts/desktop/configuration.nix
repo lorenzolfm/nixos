@@ -162,14 +162,17 @@
 
     # Publishes the box as nixos.local so LAN clients can reach it by name.
     # openFirewall is off for the same reason as sshd; the wired-LAN rule
-    # below lets mDNS in.
+    # below lets mDNS in. IPv6 is off so nixos.local publishes only its IPv4
+    # address, matching the IPv4-only firewall and fail2ban rules.
     avahi = {
       enable = true;
       openFirewall = false;
+      ipv6 = false;
       nssmdns4 = true;
       settings.publish = {
         disable-publishing = false;
         publish-addresses = true;
+        publish-aaaa-on-ipv4 = false;
       };
     };
 
