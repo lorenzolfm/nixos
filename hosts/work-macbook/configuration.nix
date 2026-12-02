@@ -34,4 +34,14 @@
     computerName = "work-macbook";
     applicationFirewall.enable = true;
   };
+
+  # The work Mac is on the work tailnet, not the personal one, so reach the
+  # desktop over the home LAN. Pinning the router-reserved IP avoids mDNS over
+  # Wi-Fi, where wired-to-wireless multicast drops break nixos.local lookups.
+  programs.ssh.extraConfig = ''
+    Host nixos nixos.local
+      HostName 10.0.1.3
+      User lorenzo
+      IdentityFile ~/.ssh/id_ed25519
+  '';
 }
