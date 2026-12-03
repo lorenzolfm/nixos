@@ -1,5 +1,5 @@
 # The work Mac. Everything both Macs share is in ../darwin. No linux-builder,
-# attic or sops here, and none of the personal casks.
+# attic or sops here, and of the personal casks only telegram.
 {
   lib,
   pkgs,
@@ -16,7 +16,11 @@
     pkgs.agent-browser
   ];
 
-  homebrew.casks = ["granola"];
+  # telegram is the native macOS app; nixpkgs has only Telegram Desktop.
+  homebrew.casks = [
+    "granola"
+    "telegram"
+  ];
 
   # Oneleet's agent checks the firewall (below) and the screen lock. Oneleet
   # itself is installed from its own .pkg: it is in neither nixpkgs nor
