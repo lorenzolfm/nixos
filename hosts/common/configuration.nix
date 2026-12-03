@@ -8,6 +8,7 @@
 }: {
   imports = [
     ./disk-cleanup.nix
+    ./github-token.nix
     ./home.nix
     ./lune.nix
   ];
