@@ -116,8 +116,8 @@
     # too, e.g. ~/Library/Application Support/Google/Chrome for google-chrome.
     onActivation.cleanup = "uninstall";
     # telegram: the native macOS app; nixpkgs has only Telegram Desktop.
-    # whatsapp: nixpkgs is behind the cask, so it would be a downgrade.
-    casks = ["telegram" "whatsapp"];
+    # signal, whatsapp: nixpkgs is behind the casks, so they would be downgrades.
+    casks = ["signal" "telegram" "whatsapp"];
   };
 
   # Not homebrew.masApps: with any entry there, onActivation.cleanup uninstalls
