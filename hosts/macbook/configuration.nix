@@ -29,12 +29,11 @@
   ];
 
   # Only what nixpkgs can't provide yet. mullvad-vpn has no macOS build there,
-  # obscura-vpn isn't packaged at all, and signal and spotify are behind the
-  # cask versions: installing them from nixpkgs would downgrade them.
+  # obscura-vpn isn't packaged at all, and spotify is behind the cask version:
+  # installing it from nixpkgs would downgrade it.
   homebrew.casks = [
     "mullvad-vpn"
     "obscura-vpn"
-    "signal"
     "spotify"
   ];
 }
