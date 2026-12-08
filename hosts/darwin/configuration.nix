@@ -115,8 +115,9 @@
     # Not "zap": zapping a cask that moves to nixpkgs deletes the app's data
     # too, e.g. ~/Library/Application Support/Google/Chrome for google-chrome.
     onActivation.cleanup = "uninstall";
-    # The native macOS app; nixpkgs has only Telegram Desktop.
-    casks = ["telegram"];
+    # telegram: the native macOS app; nixpkgs has only Telegram Desktop.
+    # whatsapp: nixpkgs is behind the cask, so it would be a downgrade.
+    casks = ["telegram" "whatsapp"];
   };
 
   # Not homebrew.masApps: with any entry there, onActivation.cleanup uninstalls
