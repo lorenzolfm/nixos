@@ -14,6 +14,7 @@
     pkgs.slack
     pkgs.uv
     pkgs.agent-browser
+    pkgs.infisical
   ];
 
   homebrew.casks = ["granola"];
