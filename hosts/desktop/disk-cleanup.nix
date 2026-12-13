@@ -64,7 +64,7 @@ in {
       description = "Check disk usage hourly and clean safe Nix and Rust artifacts";
       wantedBy = ["timers.target"];
       timerConfig = {
-        # Off-peak minute: :00/:30 are crowded and oss-board runs at :07.
+        # Off-peak minute: :00/:30 are crowded.
         OnCalendar = "*-*-* *:17:00";
         Persistent = true;
         RandomizedDelaySec = "3m";
