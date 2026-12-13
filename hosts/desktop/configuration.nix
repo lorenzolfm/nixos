@@ -7,7 +7,6 @@
     ./backup.nix
     ./disk-cleanup.nix
     ./scb-repo.nix
-    ./oss-board.nix
     ./numes.nix
     ./rgb.nix
     ./gaming.nix

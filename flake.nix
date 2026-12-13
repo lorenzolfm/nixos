@@ -57,11 +57,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.rust-overlay.follows = "rust-overlay";
     };
-    oss-board = {
-      url = "github:lorenzolfm/oss-board";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
   };
 
   outputs = {
@@ -78,7 +73,6 @@
     llm-agents,
     wt,
     lune,
-    oss-board,
     ...
   }: let
     forAllSystems = nixpkgs.lib.genAttrs [
@@ -111,7 +105,6 @@
           llm-agents
           wt
           lune
-          oss-board
           ;
       };
       modules = [
