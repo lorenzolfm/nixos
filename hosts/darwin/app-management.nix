@@ -1,3 +1,5 @@
+# Imported by work-macbook only.
+#
 # Each switch copies the apps into /Applications/Nix Apps, which takes the App
 # Management permission (Privacy & Security) for the app that ran the switch:
 # Ghostty, or lune when the switch runs in a lune pane. nix-darwin checks for

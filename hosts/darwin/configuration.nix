@@ -9,7 +9,6 @@
     ../common/configuration.nix
     ./disk-cleanup.nix
     ./display-arrangement.nix
-    ./app-management.nix
     ./lune.nix
   ];
 
