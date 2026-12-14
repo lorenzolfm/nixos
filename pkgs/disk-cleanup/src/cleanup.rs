@@ -697,6 +697,7 @@ pub fn log_user_dry_run(
                 "[dry-run] would skip {label} (free-space target reached): {}",
                 candidate.path.display()
             ));
+            count_skipped_emergency(&mut stats, &candidate.reason);
             continue;
         }
         if candidate.reason.is_emergency() && !emergency_floor_reached {
@@ -713,6 +714,7 @@ pub fn log_user_dry_run(
                 emergency_protection(&candidate.reason),
                 candidate.path.display()
             ));
+            stats.targets_skipped_active_count += 1;
             continue;
         }
         if let CleanupStrategy::Pressure {
@@ -735,6 +737,7 @@ pub fn log_user_dry_run(
                     "[dry-run] would skip {label} (free-space target reached): {}",
                     candidate.path.display()
                 ));
+                count_skipped_emergency(&mut stats, &candidate.reason);
                 continue;
             }
         }
@@ -803,6 +806,14 @@ fn format_candidate_reason(reason: &CleanupReason, now_ns: TimestampNs) -> Strin
             format!("idle {}", format_age(now_ns.age_since(*mtime_latest_ns)))
         }
         CleanupReason::Emergency { protection, .. } => emergency_reason_text(protection),
+    }
+}
+
+/// An emergency candidate left in place is still a protected `target/`: count it as
+/// skipped-active, as the scan would have without the emergency floor.
+fn count_skipped_emergency(stats: &mut UserPhaseStats, reason: &CleanupReason) {
+    if reason.is_emergency() {
+        stats.targets_skipped_active_count += 1;
     }
 }
 
@@ -946,6 +957,7 @@ pub fn apply_user_cleanup(
                 "skipped {label} (free-space target reached): {}",
                 candidate.path.display()
             ));
+            count_skipped_emergency(&mut stats, &candidate.reason);
             continue;
         }
         if let CleanupStrategy::Pressure {
@@ -978,6 +990,7 @@ pub fn apply_user_cleanup(
                     "skipped {label} (free-space target reached): {}",
                     candidate.path.display()
                 ));
+                count_skipped_emergency(&mut stats, &candidate.reason);
                 continue;
             }
         }

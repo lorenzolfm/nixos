@@ -13,8 +13,8 @@ use crate::cleanup::{
     NixGcOutcome, TmpCleanupCutoffs, TmpCleanupStats, TriggerDecision, UserCleanupCutoffs,
     UserPhaseConfig, apply_user_cleanup, build_notification, build_summary_parts,
     clean_nix_tmp_dirs, decide_run_exit_code, decide_trigger, effective_target_age, format_age,
-    format_bytes, parse_nix_gc_freed_line, remove_stale_tmp_dirs, run_user_phase_in_process,
-    try_parse_size_to_bytes,
+    format_bytes, log_user_dry_run, parse_nix_gc_freed_line, remove_stale_tmp_dirs,
+    run_user_phase_in_process, try_parse_size_to_bytes,
 };
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
@@ -3535,6 +3535,37 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
     let met = EmergencyFloor::Armed {
         floor_free_bytes: 1,
     };
+    let met_dry_run = log_user_dry_run(
+        projects.as_abs(),
+        &scan_with(pressure(met)),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        pressure(met),
+        fx.now_ns,
+    );
+    assert_eq!(met_dry_run.targets_removed.count(), 1);
+    assert_eq!(
+        met_dry_run.targets_skipped_active_count, 1,
+        "dry-run must count a skipped emergency candidate as skipped-active, like apply"
+    );
+    let target_met = CleanupStrategy::Pressure {
+        target_free_bytes: 1,
+        threshold: ThresholdPercent::try_from_i64(100).expect("100%"),
+        emergency: never_met,
+    };
+    let target_met_dry_run = log_user_dry_run(
+        projects.as_abs(),
+        &scan_with(target_met),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        target_met,
+        fx.now_ns,
+    );
+    assert_eq!(target_met_dry_run.targets_removed.count(), 0);
+    assert_eq!(
+        target_met_dry_run.targets_skipped_active_count, 1,
+        "an emergency candidate skipped at the free-space target is still skipped-active"
+    );
     let met_stats = apply_user_cleanup(
         &projects,
         projects.as_abs(),
@@ -3551,6 +3582,7 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
         "emergency candidates must stop once free space is at the floor"
     );
     assert_eq!(met_stats.targets_removed.count(), 1);
+    assert_eq!(met_stats.targets_skipped_active_count, 1);
 
     // Below the floor: deleted even while a Cargo build holds its lock.
     let CargoTargetLocks::Held(build_lock) = probe_cargo_target_locks(&busy_target) else {
