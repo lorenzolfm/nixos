@@ -90,37 +90,71 @@ in {
 
       # Before userLaunchd, so the tray restarts on the new copy.
       system.activationScripts.extraActivation.text = ''
-        if [ ! -f ${keys}/cert.pem ]; then
+        # A certificate without its key is made again: rcodesign given no key
+        # would sign ad hoc.
+        if [ ! -f ${keys}/cert.pem ] || [ ! -f ${keys}/key.pem ]; then
           echo "making the certificate that signs lune..." >&2
           mkdir -p ${keys}
           chmod 700 ${keys}
-          ${openssl} req -x509 -newkey rsa:2048 -nodes -days 36500 \
+          # openssl writes its progress where it writes its errors, so what it
+          # said is shown only when it fails.
+          if ! said=$(${openssl} req -x509 -newkey rsa:2048 -nodes -days 36500 \
             -subj "/CN=lune local signing" \
             -addext "basicConstraints=critical,CA:false" \
             -addext "keyUsage=critical,digitalSignature" \
             -addext "extendedKeyUsage=critical,codeSigning" \
-            -keyout ${keys}/key.pem -out ${keys}/cert.pem 2>/dev/null
+            -keyout ${keys}/key.pem -out ${keys}/cert.pem 2>&1); then
+            echo "$said" >&2
+            echo "error: could not make the certificate that signs lune, so the switch stopped here" >&2
+            rm -f ${keys}/key.pem ${keys}/cert.pem || true
+            exit 1
+          fi
         fi
 
-        # The copy is remade when lune or the certificate changes.
+        # The copy is remade when lune or the certificate changes, or when one
+        # of its binaries is gone.
         stamp="${luned} $(${openssl} x509 -noout -fingerprint -sha256 -in ${keys}/cert.pem)"
-        if [ "$(cat ${signed}/.signed 2>/dev/null)" != "$stamp" ]; then
+        # What macOS ties a permission to: the identifier and this certificate.
+        root=$(${openssl} x509 -noout -fingerprint -sha1 -in ${keys}/cert.pem)
+        root=''${root#*=}
+        root=''${root//:/}
+        root=''${root,,}
+        whole=1
+        for exe in ${luned}/bin/*; do
+          [ -x "${signed}/''${exe##*/}" ] || whole=0
+        done
+        if [ "$whole" = 0 ] || [ "$(cat ${signed}/.signed 2>/dev/null)" != "$stamp" ]; then
           echo "signing lune into ${signed}..." >&2
           mkdir -p ${signed}
+          # Every binary is signed before any is put in place, so a failure
+          # leaves the copy as it was, never part old and part new. No
+          # time-stamp: it is no use with a certificate made here, and asking
+          # Apple's server for one would stop a switch made offline.
           for exe in ${luned}/bin/*; do
             name=''${exe##*/}
-            # A running lune keeps its binary: a new one is renamed over it,
-            # never written into it, which would get the running one killed.
             cp -f "$exe" "${signed}/.$name.new"
             chmod 755 "${signed}/.$name.new"
+            # rcodesign signs ad hoc, and says nothing, when the key file holds
+            # no key it can use, so the result is checked against the
+            # certificate.
             if ! said=$(${rcodesign} sign \
               --pem-file ${keys}/key.pem --pem-file ${keys}/cert.pem \
               --binary-identifier "io.github.lorenzolfm.$name" \
-              "${signed}/.$name.new" 2>&1); then
+              --timestamp-url none \
+              "${signed}/.$name.new" 2>&1 &&
+              /usr/bin/codesign --verify \
+                -R "=identifier \"io.github.lorenzolfm.$name\" and certificate root = H\"$root\"" \
+                "${signed}/.$name.new" 2>&1); then
               echo "$said" >&2
-              echo "error: could not sign $name, so lune was not updated" >&2
+              echo "error: could not sign $name, so the switch stopped here and lune was not updated" >&2
+              rm -f ${signed}/.*.new || true
               exit 1
             fi
+          done
+          # A running lune keeps its binary: a new one is renamed over it,
+          # never written into it, which would get the running one killed.
+          for exe in ${luned}/bin/*; do
+            name=''${exe##*/}
             mv -f "${signed}/.$name.new" "${signed}/$name"
           done
           echo "$stamp" > ${signed}/.signed
