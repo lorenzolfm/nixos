@@ -39,10 +39,19 @@ impl UserPhaseStats {
             errors: BoundedErrors::new(),
         }
     }
+
+    pub fn record_phase_error(&mut self, message: impl Into<String>) {
+        self.has_phase_error = true;
+        self.errors.push_truncated(message);
+    }
 }
 
 /// Serialize `UserPhaseStats` to a compact RFC 8259 JSON object.
 pub fn encode_user_phase_stats_json(stats: &UserPhaseStats) -> String {
+    assert!(
+        !stats.has_phase_error || !stats.errors.is_empty(),
+        "has_phase_error requires at least one recorded error"
+    );
     let mut out = String::with_capacity(420);
     out.push('{');
     write!(
@@ -229,6 +238,9 @@ pub fn parse_user_phase_stats_json(
                     .to_string()
             })?;
     let errors = BoundedErrors::from_parts(error_items, errors_dropped_count)?;
+    if has_phase_error && errors.is_empty() {
+        return Err("has_phase_error cannot be true when errors is empty".to_string());
+    }
 
     Ok(UserPhaseStats {
         mode: parsed_mode,

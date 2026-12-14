@@ -21,7 +21,7 @@ use crate::process::{
 use crate::scan::{
     BuildArtifactKind, CleanupReason, DiskUsage, ProjectScanConfig, ProjectScanResult,
     TmpCandidate, TmpDirKind, TreeFreshness, inspect_open_tmp_tree, is_cargo_target_dir,
-    is_frontend_cache_dir, is_target_tombstone, latest_target_mtime_ns, parse_nix_tmp_pid,
+    is_frontend_cache_dir, is_target_tombstone, latest_artifact_mtime_ns, parse_nix_tmp_pid,
     probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
 };
 use crate::sys::{
@@ -29,7 +29,8 @@ use crate::sys::{
 };
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, NixGcAgeDays, NonRootAbsPath,
-    RemovedBatch, SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
+    RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy, ThresholdPercent,
+    TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -131,6 +132,33 @@ impl UserCleanupCutoffs {
 
     pub const fn target_mtime_max_ns(self) -> i128 {
         self.target_mtime_max_ns
+    }
+}
+
+/// Verified pre-delete cutoffs for `/tmp/nix-*` and `/tmp/*mutants*` cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmpCleanupCutoffs {
+    nix_mtime_max_ns: i128,
+    mutants_mtime_max_ns: i128,
+}
+
+impl TmpCleanupCutoffs {
+    pub fn new(
+        now_ns: TimestampNs,
+        tmp_age: AgeDurationNs,
+        mutants_tmp_age: AgeDurationNs,
+    ) -> Self {
+        Self {
+            nix_mtime_max_ns: tmp_age.cutoff_before(now_ns),
+            mutants_mtime_max_ns: mutants_tmp_age.cutoff_before(now_ns),
+        }
+    }
+
+    pub const fn cutoff_for(self, kind: TmpDirKind) -> i128 {
+        match kind {
+            TmpDirKind::Nix => self.nix_mtime_max_ns,
+            TmpDirKind::Mutants => self.mutants_mtime_max_ns,
+        }
     }
 }
 
@@ -264,15 +292,19 @@ pub fn decide_trigger(
 /// Resolve the effective idle duration for non-merged worktrees/projects:
 /// default 24h, dropping to 2h when disk usage is above 90% (unless the caller
 /// explicitly overrode `--target-age-hours`).
-pub fn effective_target_age(
-    configured: AgeDurationNs,
-    explicit: bool,
+pub const fn effective_target_age(
+    policy: TargetAgePolicy,
     used_percent: DiskPercent,
 ) -> AgeDurationNs {
-    if !explicit && used_percent.get() > HIGH_USAGE_THRESHOLD_PERCENT {
-        AgeDurationNs::HIGH_USAGE_TARGET
-    } else {
-        configured
+    match policy {
+        TargetAgePolicy::AdaptiveDefault => {
+            if used_percent.get() > HIGH_USAGE_THRESHOLD_PERCENT {
+                AgeDurationNs::HIGH_USAGE_TARGET
+            } else {
+                AgeDurationNs::DEFAULT_TARGET
+            }
+        }
+        TargetAgePolicy::Explicit(configured) => configured,
     }
 }
 
@@ -282,18 +314,15 @@ pub fn effective_target_age(
 pub const fn decide_run_exit_code(
     mode: CleanupMode,
     freed_bytes: u64,
-    has_candidate_errors: bool,
-    has_phase_error: bool,
+    error_severity: RunErrorSeverity,
 ) -> i32 {
-    if has_phase_error {
-        return 1;
-    }
-    if !has_candidate_errors {
-        return 0;
-    }
-    match mode {
-        CleanupMode::Apply if freed_bytes > 0 => 0,
-        CleanupMode::Apply | CleanupMode::DryRun => 1,
+    match error_severity {
+        RunErrorSeverity::None => 0,
+        RunErrorSeverity::PhaseFailure => 1,
+        RunErrorSeverity::CandidateOnly => match mode {
+            CleanupMode::Apply if freed_bytes > 0 => 0,
+            CleanupMode::Apply | CleanupMode::DryRun => 1,
+        },
     }
 }
 
@@ -346,10 +375,7 @@ pub fn run_user_phase(
         Duration::from_secs(USER_PHASE_TIMEOUT_SECONDS),
     ) else {
         let mut stats = UserPhaseStats::new(config.mode);
-        stats.has_phase_error = true;
-        stats
-            .errors
-            .push_truncated("user phase skipped: total run timeout exhausted");
+        stats.record_phase_error("user phase skipped: total run timeout exhausted");
         return stats;
     };
 
@@ -357,10 +383,7 @@ pub fn run_user_phase(
         Ok(path) => path,
         Err(err) => {
             let mut stats = UserPhaseStats::new(config.mode);
-            stats.has_phase_error = true;
-            stats
-                .errors
-                .push_truncated(format!("user phase failed to locate executable: {err}"));
+            stats.record_phase_error(format!("user phase failed to locate executable: {err}"));
             return stats;
         }
     };
@@ -426,10 +449,7 @@ pub fn run_user_phase(
         Ok(drop_cfg) => drop_cfg,
         Err(err) => {
             let mut stats = UserPhaseStats::new(config.mode);
-            stats.has_phase_error = true;
-            stats
-                .errors
-                .push_truncated(format!("user phase privilege drop setup failed: {err}"));
+            stats.record_phase_error(format!("user phase privilege drop setup failed: {err}"));
             return stats;
         }
     };
@@ -461,10 +481,7 @@ pub fn run_user_phase(
             Ok(stats) => stats,
             Err(err) => {
                 let mut stats = UserPhaseStats::new(config.mode);
-                stats.has_phase_error = true;
-                stats
-                    .errors
-                    .push_truncated(format!("failed to parse user phase output: {err}"));
+                stats.record_phase_error(format!("failed to parse user phase output: {err}"));
                 stats
             }
         },
@@ -474,10 +491,7 @@ pub fn run_user_phase(
             ..
         } => {
             let mut stats = UserPhaseStats::new(config.mode);
-            stats.has_phase_error = true;
-            stats
-                .errors
-                .push_truncated("user phase IPC output exceeded byte limit");
+            stats.record_phase_error("user phase IPC output exceeded byte limit");
             stats
         }
         CommandOutcome::Completed {
@@ -490,10 +504,7 @@ pub fn run_user_phase(
                 .failure_detail()
                 .expect("non-success CommandOutcome always has failure_detail");
             let mut stats = UserPhaseStats::new(config.mode);
-            stats.has_phase_error = true;
-            stats
-                .errors
-                .push_truncated(format!("user phase failed: {detail}"));
+            stats.record_phase_error(format!("user phase failed: {detail}"));
             stats
         }
     }
@@ -570,10 +581,7 @@ pub fn log_user_dry_run(
 
     for candidate in &scan.target_candidates {
         let size_text = format_bytes(candidate.size_bytes);
-        let label = match candidate.kind {
-            BuildArtifactKind::CargoTarget => "Rust target/",
-            BuildArtifactKind::FrontendCache => "frontend cache",
-        };
+        let label = candidate.kind.label();
         let reason_text = match &candidate.reason {
             CleanupReason::MergedWorktree { .. } => "merged worktree".to_string(),
             CleanupReason::Idle { mtime_latest_ns } => {
@@ -594,8 +602,7 @@ pub fn log_user_dry_run(
 
     if !profiles.is_empty() {
         if process::find_executable_in_path("nix-env").is_none() {
-            stats.has_phase_error = true;
-            stats.errors.push_truncated("nix-env not found on PATH");
+            stats.record_phase_error("nix-env not found on PATH");
         } else {
             for profile in profiles {
                 log(&format!(
@@ -745,7 +752,7 @@ pub fn apply_user_cleanup(
 
                 let Some(reason_text) = recheck_candidate_eligibility(
                     &candidate.path,
-                    "Rust target/",
+                    candidate.kind,
                     &candidate.reason,
                     git_bin.as_deref(),
                     cutoffs,
@@ -805,7 +812,7 @@ pub fn apply_user_cleanup(
 
                 let Some(reason_text) = recheck_candidate_eligibility(
                     &candidate.path,
-                    "frontend cache",
+                    candidate.kind,
                     &candidate.reason,
                     git_bin.as_deref(),
                     cutoffs,
@@ -846,8 +853,7 @@ pub fn apply_user_cleanup(
 
     if !profiles.is_empty() {
         let Some(nix_env) = process::find_executable_in_path("nix-env") else {
-            stats.has_phase_error = true;
-            stats.errors.push_truncated("nix-env not found on PATH");
+            stats.record_phase_error("nix-env not found on PATH");
             return stats;
         };
 
@@ -855,8 +861,7 @@ pub fn apply_user_cleanup(
             let Some(timeout) =
                 remaining_budget(deadline, Duration::from_secs(NIX_ENV_TIMEOUT_SECONDS))
             else {
-                stats.has_phase_error = true;
-                stats.errors.push_truncated(format!(
+                stats.record_phase_error(format!(
                     "nix-env {}: timeout budget exhausted",
                     profile.display()
                 ));
@@ -898,10 +903,7 @@ pub fn apply_user_cleanup(
             );
 
             if let Some(detail) = outcome.failure_detail() {
-                stats.has_phase_error = true;
-                stats
-                    .errors
-                    .push_truncated(format!("nix-env {}: {detail}", profile.display()));
+                stats.record_phase_error(format!("nix-env {}: {detail}", profile.display()));
             } else {
                 stats.user_profiles_pruned_count += 1;
             }
@@ -913,14 +915,19 @@ pub fn apply_user_cleanup(
 
 fn recheck_candidate_eligibility(
     candidate_path: &NonRootAbsPath,
-    label: &str,
+    kind: BuildArtifactKind,
     reason: &CleanupReason,
     git_bin: Option<&std::path::Path>,
     cutoffs: UserCleanupCutoffs,
     stats: &mut UserPhaseStats,
 ) -> Option<String> {
+    let label = kind.label();
     match reason {
-        CleanupReason::MergedWorktree { worktree } => {
+        CleanupReason::MergedWorktree {
+            worktree,
+            branch,
+            head_oid,
+        } => {
             let Some(git_path) = git_bin else {
                 stats.targets_skipped_active_count += 1;
                 log(&format!(
@@ -929,6 +936,14 @@ fn recheck_candidate_eligibility(
                 ));
                 return None;
             };
+            if !git::verify_worktree_head(git_path, worktree, branch, head_oid) {
+                stats.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} (worktree branch or HEAD changed during scan): {}",
+                    candidate_path.display()
+                ));
+                return None;
+            }
             if !git::is_worktree_clean(git_path, worktree) {
                 stats.targets_skipped_active_count += 1;
                 log(&format!(
@@ -957,10 +972,11 @@ fn recheck_candidate_eligibility(
                 }
             }
         }
-        CleanupReason::Idle { .. } => match latest_target_mtime_ns(
+        CleanupReason::Idle { .. } => match latest_artifact_mtime_ns(
             candidate_path,
             cutoffs.target_mtime_max_ns(),
             TARGET_MTIME_DEPTH_MAX,
+            kind.skip_mtime_children(),
         ) {
             TreeFreshness::Stale(mtime_ns) => {
                 let age = format_age(cutoffs.now_ns().age_since(mtime_ns));
@@ -1004,8 +1020,7 @@ pub fn clean_nix_tmp_dirs(
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
 ) -> TmpCleanupStats {
-    let nix_cutoff_ns = tmp_age.cutoff_before(now_ns);
-    let mutants_cutoff_ns = mutants_tmp_age.cutoff_before(now_ns);
+    let cutoffs = TmpCleanupCutoffs::new(now_ns, tmp_age, mutants_tmp_age);
     let scan = scan_stale_nix_tmp_dirs(tmp_dir, tmp_age, mutants_tmp_age, now_ns, owner_filter_uid);
     let mut stats = TmpCleanupStats {
         dirs_removed: RemovedBatch::None,
@@ -1019,8 +1034,7 @@ pub fn clean_nix_tmp_dirs(
         tmp_dir,
         &scan.stale_dirs,
         mode,
-        nix_cutoff_ns,
-        mutants_cutoff_ns,
+        cutoffs,
         owner_filter_uid,
         &mut stats,
     );
@@ -1045,8 +1059,7 @@ pub fn remove_stale_tmp_dirs(
     tmp_root: &NonRootAbsPath,
     stale_dirs: &[TmpCandidate],
     mode: CleanupMode,
-    nix_cutoff_ns: i128,
-    mutants_cutoff_ns: i128,
+    cutoffs: TmpCleanupCutoffs,
     owner_filter_uid: Option<u32>,
     stats: &mut TmpCleanupStats,
 ) {
@@ -1061,33 +1074,30 @@ pub fn remove_stale_tmp_dirs(
     for candidate in stale_dirs {
         let entry_path = &candidate.path;
         let entry_name = entry_path.file_name();
-        let cutoff_ns = match candidate.kind {
+        match candidate.kind {
             TmpDirKind::Nix => {
                 if parse_nix_tmp_pid(&entry_name).is_some_and(sys::is_pid_alive) {
                     stats.dirs_skipped_active_count += 1;
                     continue;
                 }
-                nix_cutoff_ns
             }
-            TmpDirKind::Mutants => {
-                match sys::is_dir_busy(entry_path) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        stats.dirs_skipped_active_count += 1;
-                        continue;
-                    }
-                    Err(err) => {
-                        stats.dirs_skipped_active_count += 1;
-                        log(&format!(
-                            "warning: skipped {} (process check failed during re-check): {err}",
-                            entry_path.display()
-                        ));
-                        continue;
-                    }
+            TmpDirKind::Mutants => match sys::is_dir_busy(entry_path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    stats.dirs_skipped_active_count += 1;
+                    continue;
                 }
-                mutants_cutoff_ns
-            }
-        };
+                Err(err) => {
+                    stats.dirs_skipped_active_count += 1;
+                    log(&format!(
+                        "warning: skipped {} (process check failed during re-check): {err}",
+                        entry_path.display()
+                    ));
+                    continue;
+                }
+            },
+        }
+        let cutoff_ns = cutoffs.cutoff_for(candidate.kind);
 
         // Pin the candidate directory via `O_DIRECTORY | O_NOFOLLOW`, verify ownership
         // and recency on that exact `dirfd`, then delete the same pinned inode without

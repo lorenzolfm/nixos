@@ -92,11 +92,12 @@ pub const GIT_REPOS_MAX: usize = 2048;
 pub const GIT_WORKTREES_PER_REPO_MAX: usize = 1024;
 pub const GIT_BRANCHES_PER_REPO_MAX: usize = 4096;
 pub const PROC_PIDS_MAX: usize = 100_000;
-pub const PROC_FDS_PER_PID_MAX: usize = 4096;
+pub const PROC_FDS_PER_PID_MAX: usize = 16_384;
 pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
 
 // Wall-clock deadlines (seconds). TOTAL_RUN_TIMEOUT_SECONDS fits inside
-// Linux's 1h systemd TimeoutStartSec and the hourly schedule on macOS.
+// Linux's 1h systemd TimeoutStartSec; overlapping 15-minute runs contend on
+// the advisory lock and exit quietly.
 pub const TOTAL_RUN_TIMEOUT_SECONDS: u64 = 3300;
 pub const USER_PHASE_TIMEOUT_SECONDS: u64 = 1800;
 pub const NIX_ENV_TIMEOUT_SECONDS: u64 = 600;
@@ -143,6 +144,7 @@ const _: () =
     assert!(ERRORS_MAX * (ERROR_MESSAGE_BYTES_MAX * 6 + 3) + 1024 <= SUBPROCESS_OUTPUT_BYTES_MAX);
 const _: () = assert!(PROJECTS_DISCOVERY_DEPTH_MAX > 0);
 const _: () = assert!(PROJECTS_DISCOVERY_DEPTH_MAX < WALK_DEPTH_MAX);
+const _: () = assert!(CARGO_TARGET_REL_PATHS.len() == CARGO_TOMBSTONE_REL_PATHS.len());
 const _: () = assert!(HIGH_USAGE_THRESHOLD_PERCENT > 0 && HIGH_USAGE_THRESHOLD_PERCENT < 100);
 const _: () = assert!(GIT_REPOS_MAX > 0);
 const _: () = assert!(GIT_WORKTREES_PER_REPO_MAX > 0);

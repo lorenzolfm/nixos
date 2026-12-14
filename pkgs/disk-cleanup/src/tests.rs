@@ -10,18 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cleanup::{
-    NixGcOutcome, TmpCleanupStats, TriggerDecision, UserCleanupCutoffs, UserPhaseConfig,
-    apply_user_cleanup, build_notification, build_summary_parts, clean_nix_tmp_dirs,
-    decide_run_exit_code, decide_trigger, effective_target_age, format_age, format_bytes,
-    parse_nix_gc_freed_line, remove_stale_tmp_dirs, run_user_phase_in_process,
+    NixGcOutcome, TmpCleanupCutoffs, TmpCleanupStats, TriggerDecision, UserCleanupCutoffs,
+    UserPhaseConfig, apply_user_cleanup, build_notification, build_summary_parts,
+    clean_nix_tmp_dirs, decide_run_exit_code, decide_trigger, effective_target_age, format_age,
+    format_bytes, parse_nix_gc_freed_line, remove_stale_tmp_dirs, run_user_phase_in_process,
     try_parse_size_to_bytes,
 };
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
     AGE_DAYS_MAX, CACHEDIR_TAG_SIGNATURE_BYTES, CLI_ARGS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
     NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
-    TARGET_MTIME_DEPTH_MAX, TARGET_TOMBSTONE_NAME, USER_GROUPS_MAX, WALK_DEPTH_MAX,
+    TARGET_MTIME_DEPTH_MAX, TARGET_SKIP_MTIME_CHILDREN, TARGET_TOMBSTONE_NAME, USER_GROUPS_MAX,
+    WALK_DEPTH_MAX,
 };
+use crate::git;
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
 use crate::process::{
     CommandOptions, CommandOutcome, PrivilegeDrop, ProcessExit, StderrConfig, StdoutCapture,
@@ -29,7 +31,7 @@ use crate::process::{
 };
 use crate::scan::{
     DiskUsage, ProjectScanConfig, TmpCandidate, TmpDirKind, TreeFreshness, compute_disk_usage,
-    default_lock_path, inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns,
+    default_lock_path, inspect_tmp_tree, is_cargo_target_dir, latest_artifact_mtime_ns,
     parse_nix_tmp_pid, probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
@@ -38,8 +40,8 @@ use crate::sys::{
 };
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, EntryName, NixGcAgeDays,
-    NonRootAbsPath, RemovedBatch, SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
-    finite_non_negative_seconds_to_ns,
+    NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy,
+    ThresholdPercent, TimestampNs, UserName, finite_non_negative_seconds_to_ns,
 };
 
 static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -702,6 +704,10 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
     fs::create_dir_all(second_real.as_path()).expect("mkdir second");
 
     let mut stats = TmpCleanupStats::default();
+    let future_now =
+        TimestampNs::try_new(fx.now_ns.as_i128() + NANOS_PER_SECOND).expect("future_now");
+    let zero_age = AgeDurationNs::try_from_ns(0).expect("zero age");
+    let cutoffs = TmpCleanupCutoffs::new(future_now, zero_age, zero_age);
     remove_stale_tmp_dirs(
         &tmp_dir,
         &[
@@ -717,8 +723,7 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
             },
         ],
         CleanupMode::Apply,
-        fx.now_ns.as_i128() + NANOS_PER_SECOND,
-        fx.now_ns.as_i128() + NANOS_PER_SECOND,
+        cutoffs,
         None,
         &mut stats,
     );
@@ -948,7 +953,12 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
         chmod(&locked_subdir, 0o000);
 
         assert!(matches!(
-            latest_target_mtime_ns(&target, fx.now_ns.as_i128(), TARGET_MTIME_DEPTH_MAX),
+            latest_artifact_mtime_ns(
+                &target,
+                fx.now_ns.as_i128(),
+                TARGET_MTIME_DEPTH_MAX,
+                TARGET_SKIP_MTIME_CHILDREN,
+            ),
             TreeFreshness::Unreadable(_)
         ));
         let scan = scan_projects(
@@ -1072,13 +1082,16 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
     set_mtime_ns(&fresh_tmp_file, recent_mtime_ns);
 
     let mut tmp_stats = TmpCleanupStats::default();
-    let tmp_cutoff_ns = fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND;
+    let cutoffs = TmpCleanupCutoffs::new(
+        fx.now_ns,
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_TMP,
+    );
     remove_stale_tmp_dirs(
         &tmp_dir,
         &tmp_scan.stale_dirs,
         CleanupMode::Apply,
-        tmp_cutoff_ns,
-        tmp_cutoff_ns,
+        cutoffs,
         None,
         &mut tmp_stats,
     );
@@ -1144,6 +1157,8 @@ fn ipc_json_pair_validation_rejects_empty_errors_mode_mismatch_and_tracks_drops(
         "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":-1,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]}",
         // Non-bool `has_phase_error`:
         "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":1,\"errors_dropped_count\":0,\"errors\":[]}",
+        // `has_phase_error == true` with empty `errors`:
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":true,\"errors_dropped_count\":0,\"errors\":[]}",
         // Non-string error item:
         "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[123]}",
         // Trailing data:
@@ -1665,7 +1680,12 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     set_mtime_ns(&invoked_ts, recent_mtime_ns);
 
     assert!(matches!(
-        latest_target_mtime_ns(&deep_target, cutoff_ns, TARGET_MTIME_DEPTH_MAX),
+        latest_artifact_mtime_ns(
+            &deep_target,
+            cutoff_ns,
+            TARGET_MTIME_DEPTH_MAX,
+            TARGET_SKIP_MTIME_CHILDREN,
+        ),
         TreeFreshness::Recent
     ));
     let scan = scan_projects(
@@ -1686,7 +1706,12 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         .expect("link_target");
     symlink(deep_target.as_path(), link_target.as_path()).expect("symlink target-link");
     assert!(matches!(
-        latest_target_mtime_ns(&link_target, cutoff_ns, TARGET_MTIME_DEPTH_MAX),
+        latest_artifact_mtime_ns(
+            &link_target,
+            cutoff_ns,
+            TARGET_MTIME_DEPTH_MAX,
+            TARGET_SKIP_MTIME_CHILDREN,
+        ),
         TreeFreshness::Unreadable(_)
     ));
 
@@ -1814,6 +1839,11 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
 
     let mut tmp_stats = TmpCleanupStats::default();
     let other_uid = sys::effective_uid().wrapping_add(1);
+    let cutoffs = TmpCleanupCutoffs::new(
+        fx.now_ns,
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_TMP,
+    );
     remove_stale_tmp_dirs(
         &tmp_dir,
         &[
@@ -1829,8 +1859,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
             },
         ],
         CleanupMode::Apply,
-        cutoff_ns,
-        cutoff_ns,
+        cutoffs,
         Some(other_uid),
         &mut tmp_stats,
     );
@@ -2492,43 +2521,312 @@ fn high_usage_idle_drop_and_partial_failure_exit_code() {
     let explicit_48h = AgeDurationNs::from_hours_f64("--target-age-hours", 48.0).expect("48h");
 
     assert_eq!(
-        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_85),
+        effective_target_age(TargetAgePolicy::AdaptiveDefault, pct_85),
         AgeDurationNs::DEFAULT_TARGET
     );
     assert_eq!(
-        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_90),
+        effective_target_age(TargetAgePolicy::AdaptiveDefault, pct_90),
         AgeDurationNs::DEFAULT_TARGET
     );
     assert_eq!(
-        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_91),
+        effective_target_age(TargetAgePolicy::AdaptiveDefault, pct_91),
         AgeDurationNs::HIGH_USAGE_TARGET
     );
     assert_eq!(
-        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_100),
+        effective_target_age(TargetAgePolicy::AdaptiveDefault, pct_100),
         AgeDurationNs::HIGH_USAGE_TARGET
     );
     assert_eq!(
-        effective_target_age(explicit_48h, true, pct_100),
+        effective_target_age(TargetAgePolicy::Explicit(explicit_48h), pct_100),
         explicit_48h
     );
 
     // Partial candidate failure when space was freed exits 0; phase errors or zero freed exit 1.
     assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 4096, true, false),
+        decide_run_exit_code(CleanupMode::Apply, 4096, RunErrorSeverity::CandidateOnly),
         0
     );
-    assert_eq!(decide_run_exit_code(CleanupMode::Apply, 0, true, false), 1);
     assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 4096, true, true),
-        1
-    );
-    assert_eq!(decide_run_exit_code(CleanupMode::Apply, 0, false, false), 0);
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::DryRun, 4096, true, false),
+        decide_run_exit_code(CleanupMode::Apply, 0, RunErrorSeverity::CandidateOnly),
         1
     );
     assert_eq!(
-        decide_run_exit_code(CleanupMode::DryRun, 0, false, false),
+        decide_run_exit_code(CleanupMode::Apply, 4096, RunErrorSeverity::PhaseFailure),
+        1
+    );
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::Apply, 0, RunErrorSeverity::None),
         0
+    );
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::DryRun, 4096, RunErrorSeverity::CandidateOnly),
+        1
+    );
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::DryRun, 0, RunErrorSeverity::None),
+        0
+    );
+}
+
+#[test]
+fn git_worktree_anchoring_rejects_parent_escape_and_symlinked_ancestors() {
+    let fx = TestFixture::new("git-anchor-security");
+    let projects = fx.projects_dir();
+    let repo_dir = NonRootAbsPath::from_absolute(&projects.as_path().join("repo")).expect("repo");
+    fs::create_dir_all(repo_dir.as_path()).expect("mkdir repo");
+
+    // Outside directory reachable via `..` or via a symlink inside `Projects`.
+    let outside = fx.root.as_path().join("outside-secret");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let escape_via_dotdot = format!("{}/repo/../../outside-secret", projects.display());
+
+    let symlink_parent = projects.as_path().join("link-parent");
+    symlink(&outside, &symlink_parent).expect("symlink link-parent");
+    let outside_child = outside.join("real-subdir");
+    fs::create_dir_all(&outside_child).expect("mkdir real-subdir");
+    let escape_via_symlink = format!("{}/link-parent/real-subdir", projects.display());
+
+    let safe_wt = projects.as_path().join("repo").join("wt-safe");
+    fs::create_dir_all(&safe_wt).expect("mkdir wt-safe");
+
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    let porcelain = format!(
+        "worktree {escape_via_dotdot}\nHEAD {oid}\nbranch refs/heads/feat-dotdot\n\n\
+         worktree {escape_via_symlink}\nHEAD {oid}\nbranch refs/heads/feat-sym\n\n\
+         worktree {}\nHEAD {oid}\nbranch refs/heads/feat-safe\n\n",
+        safe_wt.display()
+    );
+
+    let parsed = git::parse_worktree_porcelain(&porcelain, &repo_dir, &projects, None);
+    assert_eq!(parsed.len(), 1);
+    let wt = parsed.first().expect("one parsed worktree");
+    assert_eq!(wt.path.as_path(), safe_wt.as_path());
+    assert_eq!(wt.branch.as_deref(), Some("feat-safe"));
+    assert_eq!(wt.head_oid.as_deref(), Some(oid));
+}
+
+#[test]
+fn git_clean_ignores_show_untracked_no_and_branch_tag_collision_and_head_toctou() {
+    let fx = TestFixture::new("git-edge-cases");
+    let projects = fx.projects_dir();
+    let one_hour_ago_ns = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+
+    let repo_dir = projects.as_path().join("misc").join("edge-repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join(".gitignore"), "target/\n").expect("write .gitignore");
+    fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"edge\"\n")
+        .expect("write Cargo.toml");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    // 1. Worktree with `status.showUntrackedFiles = no` and an untracked file must be dirty.
+    let wt_untracked = projects.as_path().join("misc").join("wt-untracked");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-untracked",
+            wt_untracked.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    run_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"]);
+    fs::write(wt_untracked.join("wip.rs"), "fn wip() {}\n").expect("write wip.rs");
+    let untracked_target = populate_cargo_target(&wt_untracked, one_hour_ago_ns);
+
+    // 2. Merged branch whose name collides with a tag must still be recognized as merged.
+    let wt_tag_collide = projects.as_path().join("misc").join("wt-tag-collide");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "release-1",
+            wt_tag_collide.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    run_git(&repo_dir, &["tag", "release-1"]);
+    let collide_target = populate_cargo_target(&wt_tag_collide, one_hour_ago_ns);
+
+    // 3. Merged worktree that receives a new commit between scan and apply must be skipped!
+    let wt_toctou = projects.as_path().join("misc").join("wt-toctou");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-toctou",
+            wt_toctou.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    let toctou_target = populate_cargo_target(&wt_toctou, one_hour_ago_ns);
+
+    // Scan first while `wt_toctou` is merged and clean.
+    let scan_config = ProjectScanConfig {
+        now_ns: fx.now_ns,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+    };
+    let scan = scan_projects(&projects, &scan_config);
+
+    // Untracked worktree must NOT be in scan candidates despite `status.showUntrackedFiles = no`.
+    assert!(
+        !scan
+            .target_candidates
+            .iter()
+            .any(|c| c.path.as_path() == untracked_target.as_path()),
+        "worktree with untracked file must not be treated as clean"
+    );
+    assert!(
+        scan.target_candidates
+            .iter()
+            .any(|c| c.path.as_path() == collide_target.as_path()),
+        "merged branch colliding with tag name must still be detected"
+    );
+    assert!(
+        scan.target_candidates
+            .iter()
+            .any(|c| c.path.as_path() == toctou_target.as_path()),
+        "merged clean worktree should be scanned before TOCTOU commit"
+    );
+
+    // Commit new unmerged work on `wt_toctou` AFTER scan and BEFORE apply (`git status` stays clean).
+    fs::write(wt_toctou.join("new_feature.rs"), "fn fresh() {}\n").expect("write new_feature.rs");
+    run_git(&wt_toctou, &["add", "new_feature.rs"]);
+    run_git(&wt_toctou, &["commit", "-m", "new unmerged commit"]);
+
+    let cutoffs = UserCleanupCutoffs::new(
+        fx.now_ns,
+        AgeDurationNs::DEFAULT_RESULT,
+        AgeDurationNs::DEFAULT_TARGET,
+    );
+    let stats = apply_user_cleanup(
+        &projects,
+        &scan,
+        &[],
+        NixGcAgeDays::DEFAULT,
+        cutoffs,
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert!(
+        stats.errors.is_empty(),
+        "unexpected errors: {:?}",
+        stats.errors
+    );
+    assert!(
+        !collide_target.exists(),
+        "tag-colliding merged target should be cleaned"
+    );
+    assert!(
+        untracked_target.exists(),
+        "untracked worktree target must remain"
+    );
+    assert!(
+        toctou_target.exists(),
+        "worktree with new commit after scan must be skipped at apply time"
+    );
+}
+
+#[test]
+fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
+    let fx = TestFixture::new("vite-deps-and-nested-repo");
+    let projects = fx.projects_dir();
+    let old_mtime_ns = fx.now_ns.as_i128() - 48 * 3600 * NANOS_PER_SECOND;
+    let recent_mtime_ns = fx.now_ns.as_i128() - 30 * 60 * NANOS_PER_SECOND;
+    let one_hour_ago_ns = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+
+    // 1. Standalone project with an old `node_modules/.vite/deps/` dir whose `_metadata.json`
+    //    was updated in place 30m ago (so `.vite` and `.vite/deps` dir mtimes stay 48h old!).
+    let web_app = projects.as_path().join("web-app");
+    let vite_dir = web_app.join("node_modules").join(".vite");
+    let vite_deps = vite_dir.join("deps");
+    fs::create_dir_all(&vite_deps).expect("mkdir .vite/deps");
+    fs::write(web_app.join("package.json"), "{}\n").expect("write package.json");
+    let vite_meta = vite_deps.join("_metadata.json");
+    fs::write(&vite_meta, "{\"hash\":\"abc\"}\n").expect("write _metadata.json");
+    set_mtime_ns(&vite_meta, recent_mtime_ns);
+    set_mtime_ns(&vite_deps, old_mtime_ns);
+    set_mtime_ns(&vite_dir, old_mtime_ns);
+
+    // 2. Outer merged worktree containing an independent inner git repo at `backend/`
+    //    that is on an unmerged branch => `backend/target` must NOT be claimed by outer worktree.
+    let outer_repo = projects.as_path().join("org").join("outer");
+    fs::create_dir_all(&outer_repo).expect("mkdir outer");
+    run_git(&outer_repo, &["init", "-b", "main"]);
+    fs::write(outer_repo.join(".gitignore"), "target/\nbackend/\n").expect("write .gitignore");
+    fs::write(
+        outer_repo.join("Cargo.toml"),
+        "[package]\nname = \"outer\"\n",
+    )
+    .expect("write Cargo.toml");
+    run_git(&outer_repo, &["add", "."]);
+    run_git(&outer_repo, &["commit", "-m", "init outer"]);
+
+    let wt_outer = projects.as_path().join("org").join("wt-outer-merged");
+    run_git(
+        &outer_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-outer",
+            wt_outer.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    let outer_target = populate_cargo_target(&wt_outer, one_hour_ago_ns);
+
+    // Independent nested git repo at `wt-outer-merged/backend` on an unmerged branch.
+    let inner_backend = wt_outer.join("backend");
+    fs::create_dir_all(&inner_backend).expect("mkdir backend");
+    run_git(&inner_backend, &["init", "-b", "main"]);
+    fs::write(inner_backend.join(".gitignore"), "target/\n").expect("write inner .gitignore");
+    fs::write(
+        inner_backend.join("Cargo.toml"),
+        "[package]\nname = \"inner\"\n",
+    )
+    .expect("write inner Cargo.toml");
+    run_git(&inner_backend, &["add", "."]);
+    run_git(&inner_backend, &["commit", "-m", "init inner"]);
+    run_git(&inner_backend, &["checkout", "-b", "feat-inner-unmerged"]);
+    fs::write(inner_backend.join("wip.txt"), "unmerged\n").expect("write inner wip");
+    run_git(&inner_backend, &["add", "wip.txt"]);
+    run_git(&inner_backend, &["commit", "-m", "inner wip"]);
+    let inner_target = populate_cargo_target(&inner_backend, one_hour_ago_ns);
+
+    let config = UserPhaseConfig {
+        projects_dir: &projects,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+        nix_gc_age_days: NixGcAgeDays::DEFAULT,
+        mode: CleanupMode::Apply,
+        now_ns: fx.now_ns,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
+    assert!(
+        stats.errors.is_empty(),
+        "unexpected errors: {:?}",
+        stats.errors
+    );
+
+    assert!(
+        vite_dir.exists(),
+        "recently updated node_modules/.vite/deps/_metadata.json must prevent deletion"
+    );
+    assert!(
+        !outer_target.exists(),
+        "merged outer worktree's own target/ should be cleaned"
+    );
+    assert!(
+        inner_target.exists(),
+        "unmerged nested git repo's backend/target/ must be preserved"
     );
 }

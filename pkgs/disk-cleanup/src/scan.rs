@@ -58,11 +58,31 @@ pub enum BuildArtifactKind {
     FrontendCache,
 }
 
+impl BuildArtifactKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CargoTarget => "Rust target/",
+            Self::FrontendCache => "frontend cache",
+        }
+    }
+
+    pub const fn skip_mtime_children(self) -> &'static [&'static str] {
+        match self {
+            Self::CargoTarget => TARGET_SKIP_MTIME_CHILDREN,
+            Self::FrontendCache => &[],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupReason {
     /// Merged into the repo's default branch (or deleted upstream), clean `git status`,
     /// and no process currently inside the worktree.
-    MergedWorktree { worktree: NonRootAbsPath },
+    MergedWorktree {
+        worktree: NonRootAbsPath,
+        branch: String,
+        head_oid: String,
+    },
     /// Idle longer than the configured target age cutoff.
     Idle { mtime_latest_ns: i128 },
 }
@@ -408,16 +428,17 @@ pub fn probe_cargo_target_locks(target_dir: &NonRootAbsPath) -> CargoTargetLocks
     probe
 }
 
-/// Find the most recent mtime inside a Cargo `target/` directory using `dirfd`-anchored
-/// `O_DIRECTORY | O_NOFOLLOW` traversal (fails closed).
+/// Find the most recent mtime inside a build artifact directory (`CargoTarget` or
+/// `FrontendCache`) using `dirfd`-anchored `O_DIRECTORY | O_NOFOLLOW` traversal.
 ///
-/// Skips recursing into `deps/` and `examples/` while still stat-ing those
-/// directories themselves. Distinguishes recent modifications from unreadable
-/// entries and walk-limit overflows so failures are never miscounted as recent.
-pub fn latest_target_mtime_ns(
-    target_dir: &NonRootAbsPath,
+/// Skips recursing into directory names listed in `skip_children` (e.g. Cargo's
+/// `deps/` and `examples/`, while inspecting all subdirectories for Vite/SvelteKit
+/// caches where `node_modules/.vite/deps/` holds the cache itself).
+pub fn latest_artifact_mtime_ns(
+    artifact_dir: &NonRootAbsPath,
     cutoff_ns: i128,
     depth_max: usize,
+    skip_children: &[&str],
 ) -> TreeFreshness<i128> {
     assert!(depth_max >= 1, "depth_max must be at least 1");
     assert!(
@@ -425,8 +446,8 @@ pub fn latest_target_mtime_ns(
         "depth_max exceeds WALK_DEPTH_MAX"
     );
 
-    let parent_abs = target_dir.parent();
-    let root_name = target_dir.file_name();
+    let parent_abs = artifact_dir.parent();
+    let root_name = artifact_dir.file_name();
     let (root_dir, root_stat) = match sys::open_dir_entry_nofollow(&parent_abs, &root_name) {
         Ok(opened) => opened,
         Err(err) => return TreeFreshness::Unreadable(err),
@@ -451,7 +472,7 @@ pub fn latest_target_mtime_ns(
         }
         assert!(
             stack.len() <= depth_max,
-            "latest_target_mtime_ns stack exceeded depth_max"
+            "latest_artifact_mtime_ns stack exceeded depth_max"
         );
 
         let next_step = {
@@ -491,7 +512,7 @@ pub fn latest_target_mtime_ns(
         if entry_stat.is_dir {
             let is_skipped_child = entry_name
                 .to_str()
-                .is_some_and(|name| TARGET_SKIP_MTIME_CHILDREN.contains(&name));
+                .is_some_and(|name| skip_children.contains(&name));
             if !is_skipped_child && depth + 1 < depth_max {
                 if entry_stat.device_id != root_device_id {
                     return TreeFreshness::Unreadable(io::Error::new(
@@ -795,13 +816,17 @@ pub fn scan_projects(
                 continue;
             }
 
-            if seen_roots.len() < CANDIDATES_MAX && seen_roots.insert(entry_path.clone()) {
-                discovered_roots.push(entry_path.clone());
+            if seen_roots.len() < CANDIDATES_MAX {
+                if seen_roots.insert(entry_path.clone()) {
+                    discovered_roots.push(entry_path.clone());
+                }
+            } else {
+                warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
             }
 
             if let Some(git_path) = git_bin.as_deref()
                 && git_repos_queried_count < GIT_REPOS_MAX
-                && git::is_git_repo_dir(entry_path.as_path())
+                && git::is_git_repo_dir(&entry_path)
             {
                 let canon_entry = fs::canonicalize(entry_path.as_path())
                     .unwrap_or_else(|_| entry_path.as_path().to_path_buf());
@@ -814,6 +839,10 @@ pub fn scan_projects(
                         canon_projects_dir.as_deref(),
                     );
                     for wt in repo_worktrees {
+                        if worktree_map.len() >= CANDIDATES_MAX {
+                            warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                            break;
+                        }
                         let canon_wt = fs::canonicalize(wt.path.as_path())
                             .unwrap_or_else(|_| wt.path.as_path().to_path_buf());
                         known_git_dirs.insert(canon_wt);
@@ -832,10 +861,40 @@ pub fn scan_projects(
         }
     }
 
+    // Order Git worktree roots deepest-first (tie-breaking lexicographically for
+    // determinism) so nested Git repos/submodules claim their own artifacts before
+    // any enclosing worktree, and worktrees claim `backend/target` before non-worktree
+    // child roots visit the same directory.
+    let mut sorted_worktree_roots: Vec<NonRootAbsPath> = worktree_map.keys().cloned().collect();
+    sorted_worktree_roots.sort_by(|left, right| {
+        let left_depth = left.as_path().components().count();
+        let right_depth = right.as_path().components().count();
+        right_depth.cmp(&left_depth).then_with(|| {
+            left.as_os_str()
+                .as_bytes()
+                .cmp(right.as_os_str().as_bytes())
+        })
+    });
+
+    let mut ordered_roots: Vec<(NonRootAbsPath, Option<NonRootAbsPath>)> = Vec::with_capacity(
+        sorted_worktree_roots
+            .len()
+            .saturating_add(discovered_roots.len()),
+    );
+    for wt_path in sorted_worktree_roots {
+        ordered_roots.push((wt_path.clone(), Some(wt_path)));
+    }
+    for root in &discovered_roots {
+        if !worktree_map.contains_key(root) {
+            ordered_roots.push((root.clone(), None));
+        }
+    }
+    assert!(ordered_roots.len() <= CANDIDATES_MAX.saturating_mul(2));
+
     // Also inspect direct `result` / `result-*` symlinks inside worktree roots discovered
     // at depth >= `PROJECTS_DISCOVERY_DEPTH_MAX` (or via `git worktree list`) that were
     // not enumerated as parent directories during BFS above.
-    for root in &discovered_roots {
+    for (root, _) in &ordered_roots {
         if visited_for_results.contains(root.as_abs()) {
             continue;
         }
@@ -890,20 +949,6 @@ pub fn scan_projects(
         }
     }
 
-    // Probe fixed artifact paths under every discovered root. Visit Git worktree roots
-    // first so nested artifacts (e.g. `backend/target`, `fuzz/target`) bind to their
-    // enclosing worktree before a non-worktree child root visits the same directory.
-    let mut ordered_roots: Vec<(NonRootAbsPath, Option<NonRootAbsPath>)> =
-        Vec::with_capacity(discovered_roots.len());
-    for wt_path in worktree_map.keys() {
-        ordered_roots.push((wt_path.clone(), Some(wt_path.clone())));
-    }
-    for root in &discovered_roots {
-        if !worktree_map.contains_key(root) {
-            ordered_roots.push((root.clone(), None));
-        }
-    }
-
     let mut seen_tombstones: HashSet<NonRootAbsPath> = HashSet::new();
     let mut seen_artifacts: HashSet<NonRootAbsPath> = HashSet::new();
     let mut pending_artifacts: Vec<PendingArtifact> = Vec::new();
@@ -922,12 +967,8 @@ pub fn scan_projects(
                     result
                         .target_tombstones
                         .push(TargetTombstoneCandidate { path, size_bytes });
-                } else if !candidates_limit_warned {
-                    candidates_limit_warned = true;
-                    log(&format!(
-                        "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
-                        projects_dir.display()
-                    ));
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
                 }
             }
         }
@@ -939,12 +980,16 @@ pub fn scan_projects(
             if !seen_artifacts.insert(path.clone()) {
                 continue;
             }
-            if is_cargo_target_dir(&path) && pending_artifacts.len() < CANDIDATES_MAX {
-                pending_artifacts.push(PendingArtifact {
-                    path,
-                    kind: BuildArtifactKind::CargoTarget,
-                    worktree: worktree.clone(),
-                });
+            if is_cargo_target_dir(&path) {
+                if pending_artifacts.len() < CANDIDATES_MAX {
+                    pending_artifacts.push(PendingArtifact {
+                        path,
+                        kind: BuildArtifactKind::CargoTarget,
+                        worktree: worktree.clone(),
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
             }
         }
 
@@ -955,12 +1000,16 @@ pub fn scan_projects(
             if !seen_artifacts.insert(path.clone()) {
                 continue;
             }
-            if is_frontend_cache_dir(&path) && pending_artifacts.len() < CANDIDATES_MAX {
-                pending_artifacts.push(PendingArtifact {
-                    path,
-                    kind: BuildArtifactKind::FrontendCache,
-                    worktree: worktree.clone(),
-                });
+            if is_frontend_cache_dir(&path) {
+                if pending_artifacts.len() < CANDIDATES_MAX {
+                    pending_artifacts.push(PendingArtifact {
+                        path,
+                        kind: BuildArtifactKind::FrontendCache,
+                        worktree: worktree.clone(),
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
             }
         }
     }
@@ -985,7 +1034,7 @@ pub fn scan_projects(
         }
 
         if let Some(wt_path) = &pending.worktree
-            && merged_clean_idle_worktrees.contains(wt_path)
+            && let Some((branch, head_oid)) = merged_clean_idle_worktrees.get(wt_path)
         {
             if result.target_candidates.len() < CANDIDATES_MAX {
                 let size_bytes = dir_disk_usage(&pending.path);
@@ -994,20 +1043,23 @@ pub fn scan_projects(
                     kind: pending.kind,
                     reason: CleanupReason::MergedWorktree {
                         worktree: wt_path.clone(),
+                        branch: branch.clone(),
+                        head_oid: head_oid.clone(),
                     },
                     size_bytes,
                 });
-            } else if !candidates_limit_warned {
-                candidates_limit_warned = true;
-                log(&format!(
-                    "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
-                    projects_dir.display()
-                ));
+            } else {
+                warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
             }
             continue;
         }
 
-        match latest_target_mtime_ns(&pending.path, target_mtime_max_ns, TARGET_MTIME_DEPTH_MAX) {
+        match latest_artifact_mtime_ns(
+            &pending.path,
+            target_mtime_max_ns,
+            TARGET_MTIME_DEPTH_MAX,
+            pending.kind.skip_mtime_children(),
+        ) {
             TreeFreshness::Stale(mtime_latest_ns) => {
                 if result.target_candidates.len() < CANDIDATES_MAX {
                     let size_bytes = dir_disk_usage(&pending.path);
@@ -1017,12 +1069,8 @@ pub fn scan_projects(
                         reason: CleanupReason::Idle { mtime_latest_ns },
                         size_bytes,
                     });
-                } else if !candidates_limit_warned {
-                    candidates_limit_warned = true;
-                    log(&format!(
-                        "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
-                        projects_dir.display()
-                    ));
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
                 }
             }
             TreeFreshness::Recent => {
@@ -1060,6 +1108,16 @@ pub fn scan_projects(
     result
 }
 
+fn warn_candidates_limit_once(projects_dir: &SafeProjectsDir, warned: &mut bool) {
+    if !*warned {
+        *warned = true;
+        log(&format!(
+            "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
+            projects_dir.display()
+        ));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_collect_stale_result_symlink(
     projects_dir: &SafeProjectsDir,
@@ -1082,12 +1140,8 @@ fn maybe_collect_stale_result_symlink(
         if is_stale_nix_link && seen_result_paths.insert(entry_path.clone()) {
             if stale_results.len() < CANDIDATES_MAX {
                 stale_results.push((entry_path.clone(), mtime_ns));
-            } else if !*candidates_limit_warned {
-                *candidates_limit_warned = true;
-                log(&format!(
-                    "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
-                    projects_dir.display()
-                ));
+            } else {
+                warn_candidates_limit_once(projects_dir, candidates_limit_warned);
             }
         }
     }
@@ -1096,8 +1150,14 @@ fn maybe_collect_stale_result_symlink(
 /// Resolve `root/<rel>` only if every component along `rel` is a real directory
 /// (never traversing a symlink).
 fn probe_real_subdir_no_symlinks(root: &NonRootAbsPath, rel: &Path) -> Option<NonRootAbsPath> {
+    assert!(!rel.as_os_str().is_empty(), "rel path must be non-empty");
     let mut current = root.clone();
+    let mut depth: usize = 0;
     for component in rel.components() {
+        depth = depth.saturating_add(1);
+        if depth > WALK_DEPTH_MAX {
+            return None;
+        }
         let Component::Normal(part) = component else {
             return None;
         };
@@ -1109,6 +1169,7 @@ fn probe_real_subdir_no_symlinks(root: &NonRootAbsPath, rel: &Path) -> Option<No
         }
         current = next;
     }
+    assert!(depth > 0);
     Some(current)
 }
 
@@ -1116,9 +1177,10 @@ fn find_immediately_cleanable_worktrees(
     git_bin: Option<&Path>,
     pending_artifacts: &[PendingArtifact],
     worktree_map: &HashMap<NonRootAbsPath, GitWorktree>,
-) -> HashSet<NonRootAbsPath> {
+) -> HashMap<NonRootAbsPath, (String, String)> {
+    assert!(pending_artifacts.len() <= CANDIDATES_MAX);
     let Some(git_path) = git_bin else {
-        return HashSet::new();
+        return HashMap::new();
     };
 
     let mut candidate_wts: Vec<NonRootAbsPath> = Vec::new();
@@ -1131,17 +1193,20 @@ fn find_immediately_cleanable_worktrees(
         }
     }
     if candidate_wts.is_empty() {
-        return HashSet::new();
+        return HashMap::new();
     }
 
     let mut repo_states: HashMap<NonRootAbsPath, RepoBranchState> = HashMap::new();
-    let mut merged_and_clean: Vec<NonRootAbsPath> = Vec::new();
+    let mut merged_and_clean: Vec<(NonRootAbsPath, String, String)> = Vec::new();
 
     for wt_path in candidate_wts {
         let Some(wt) = worktree_map.get(&wt_path) else {
             continue;
         };
         let Some(branch) = wt.branch.as_deref() else {
+            continue;
+        };
+        let Some(head_oid) = wt.head_oid.as_deref() else {
             continue;
         };
         let branch_state = repo_states
@@ -1153,29 +1218,34 @@ fn find_immediately_cleanable_worktrees(
         if !git::is_worktree_clean(git_path, &wt_path) {
             continue;
         }
-        merged_and_clean.push(wt_path);
+        merged_and_clean.push((wt_path, branch.to_string(), head_oid.to_string()));
     }
 
     if merged_and_clean.is_empty() {
-        return HashSet::new();
+        return HashMap::new();
     }
 
-    let busy_indices = match sys::find_busy_directories(&merged_and_clean) {
+    let busy_paths: Vec<NonRootAbsPath> = merged_and_clean
+        .iter()
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    let busy_indices = match sys::find_busy_directories(&busy_paths) {
         Ok(busy) => busy,
         Err(err) => {
             log(&format!(
                 "warning: failed to inspect active processes for merged worktrees: {err}; falling back to idle rule"
             ));
-            return HashSet::new();
+            return HashMap::new();
         }
     };
 
-    let mut cleanable = HashSet::with_capacity(merged_and_clean.len());
-    for (index, wt_path) in merged_and_clean.into_iter().enumerate() {
+    let mut cleanable = HashMap::with_capacity(merged_and_clean.len());
+    for (index, (wt_path, branch, head_oid)) in merged_and_clean.into_iter().enumerate() {
         if !busy_indices.contains(&index) {
-            cleanable.insert(wt_path);
+            cleanable.insert(wt_path, (branch, head_oid));
         }
     }
+    assert!(cleanable.len() <= busy_paths.len());
     cleanable
 }
 

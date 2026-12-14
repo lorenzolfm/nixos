@@ -1992,17 +1992,28 @@ pub fn find_busy_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usiz
         return Ok(HashSet::new());
     }
 
-    let targets: Vec<PathBuf> = dirs
-        .iter()
-        .map(|dir| fs::canonicalize(dir.as_path()).unwrap_or_else(|_| dir.as_path().to_path_buf()))
-        .collect();
+    let mut targets = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        match fs::canonicalize(dir.as_path()) {
+            Ok(canon) => targets.push(canon),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                targets.push(dir.as_path().to_path_buf());
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
-    find_busy_directories_platform(&targets)
+    let busy = find_busy_directories_platform(&targets)?;
+    assert!(busy.len() <= dirs.len());
+    Ok(busy)
 }
 
 #[cfg(target_os = "linux")]
 fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
     use crate::constants::{PROC_FDS_PER_PID_MAX, PROC_PIDS_MAX};
+
+    assert!(!targets.is_empty(), "targets must be non-empty");
+    assert!(targets.len() <= CANDIDATES_MAX);
 
     let mut busy: HashSet<usize> = HashSet::new();
     let self_pid = std::process::id();
@@ -2010,12 +2021,14 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
 
     let mut pids_seen_count: usize = 0;
     for entry_result in proc_entries {
-        pids_seen_count = pids_seen_count.saturating_add(1);
-        if pids_seen_count > PROC_PIDS_MAX {
-            break;
-        }
         if busy.len() == targets.len() {
             break;
+        }
+        pids_seen_count = pids_seen_count.saturating_add(1);
+        if pids_seen_count > PROC_PIDS_MAX {
+            return Err(io::Error::other(format!(
+                "/proc exceeded {PROC_PIDS_MAX} entries limit"
+            )));
         }
         let Ok(entry) = entry_result else {
             continue;
@@ -2047,12 +2060,14 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
         };
         let mut fds_seen_count: usize = 0;
         for fd_result in fd_entries {
-            fds_seen_count = fds_seen_count.saturating_add(1);
-            if fds_seen_count > PROC_FDS_PER_PID_MAX {
-                break;
-            }
             if busy.len() == targets.len() {
                 break;
+            }
+            fds_seen_count = fds_seen_count.saturating_add(1);
+            if fds_seen_count > PROC_FDS_PER_PID_MAX {
+                return Err(io::Error::other(format!(
+                    "/proc/{pid}/fd exceeded {PROC_FDS_PER_PID_MAX} entries limit"
+                )));
             }
             let Ok(fd_entry) = fd_result else {
                 continue;
@@ -2071,6 +2086,7 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
         }
     }
 
+    assert!(busy.len() <= targets.len());
     Ok(busy)
 }
 
@@ -2079,7 +2095,12 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
     use std::time::Duration;
 
     use crate::constants::{LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS};
-    use crate::process::{self, CommandOptions, StderrConfig, StdoutConfig};
+    use crate::process::{
+        self, CommandOptions, CommandOutcome, StderrConfig, StdoutCapture, StdoutConfig,
+    };
+
+    assert!(!targets.is_empty(), "targets must be non-empty");
+    assert!(targets.len() <= CANDIDATES_MAX);
 
     let stream_lines_max =
         NonZeroU64::new(LSOF_STREAM_LINES_MAX).expect("LSOF_STREAM_LINES_MAX > 0");
@@ -2127,6 +2148,18 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
     if let Some(detail) = outcome.failure_detail() {
         return Err(io::Error::other(format!("lsof failed: {detail}")));
     }
+    if let CommandOutcome::Completed {
+        stdout: StdoutCapture::NotCaptured { lines_count },
+        ..
+    } = outcome
+        && lines_count >= LSOF_STREAM_LINES_MAX
+        && busy.len() < targets.len()
+    {
+        return Err(io::Error::other(format!(
+            "lsof output reached {LSOF_STREAM_LINES_MAX} lines limit"
+        )));
+    }
+    assert!(busy.len() <= targets.len());
     Ok(busy)
 }
 
@@ -2156,6 +2189,7 @@ fn strip_deleted_suffix(raw: &OsStr) -> &Path {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], busy: &mut HashSet<usize>) {
+    assert!(busy.len() <= targets.len());
     for (index, dir) in targets.iter().enumerate() {
         if busy.contains(&index) {
             continue;
@@ -2164,4 +2198,5 @@ fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], busy: &mut HashS
             busy.insert(index);
         }
     }
+    assert!(busy.len() <= targets.len());
 }

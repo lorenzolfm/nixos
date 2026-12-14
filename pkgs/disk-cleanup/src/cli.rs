@@ -12,7 +12,7 @@ use crate::constants::CLI_ARGS_MAX;
 use crate::sys;
 use crate::types::{
     AbsPath, AgeDurationNs, CleanupMode, NixGcAgeDays, NonRootAbsPath, SafeProjectsDir,
-    ThresholdPercent, TimestampNs, UserName,
+    TargetAgePolicy, ThresholdPercent, TimestampNs, UserName,
 };
 
 pub const USAGE: &str = "\
@@ -43,8 +43,7 @@ pub struct OrchestratorArgs {
     pub user: UserName,
     pub projects_dir: Option<SafeProjectsDir>,
     pub result_age: AgeDurationNs,
-    pub target_age: AgeDurationNs,
-    pub target_age_explicit: bool,
+    pub target_age: TargetAgePolicy,
     pub nix_gc_age_days: NixGcAgeDays,
     pub tmp_age: AgeDurationNs,
     pub mutants_tmp_age: AgeDurationNs,
@@ -435,8 +434,8 @@ where
         user: resolved_user,
         projects_dir,
         result_age: result_age_days.unwrap_or(AgeDurationNs::DEFAULT_RESULT),
-        target_age: target_age_hours.unwrap_or(AgeDurationNs::DEFAULT_TARGET),
-        target_age_explicit: target_age_hours.is_some(),
+        target_age: target_age_hours
+            .map_or(TargetAgePolicy::AdaptiveDefault, TargetAgePolicy::Explicit),
         nix_gc_age_days,
         tmp_age: tmp_age.unwrap_or(AgeDurationNs::DEFAULT_TMP),
         mutants_tmp_age: mutants_tmp_age.unwrap_or(AgeDurationNs::DEFAULT_MUTANTS_TMP),

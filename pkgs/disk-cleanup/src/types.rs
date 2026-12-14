@@ -24,6 +24,25 @@ pub enum CleanupMode {
     Apply,
 }
 
+/// Idle-time policy for non-merged build artifacts: either the adaptive default
+/// (24h, dropping to 2h above 90% disk usage) or an explicit CLI override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetAgePolicy {
+    AdaptiveDefault,
+    Explicit(AgeDurationNs),
+}
+
+/// Highest error severity encountered during a cleanup run.
+///
+/// Collapses the two-boolean `(has_candidate_errors, has_phase_error)` pair so
+/// the illegal state `(false, true)` is unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunErrorSeverity {
+    None,
+    CandidateOnly,
+    PhaseFailure,
+}
+
 impl CleanupMode {
     pub const fn as_ipc_str(self) -> &'static str {
         match self {

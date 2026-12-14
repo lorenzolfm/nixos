@@ -3,9 +3,9 @@
 //! When disk usage reaches the configured threshold (default 85%), this binary
 //! reclaims space across four safe targets:
 //!   1. Stale Nix `result` / `result-*` symlinks under `~/Projects` (unpins GC roots)
-//!   2. Old Rust `target/` build directories under `~/Projects` (oldest first,
-//!      skipping locked or recently active builds)
-//!   3. Stale `/tmp/nix-*` shell/build directories older than 24h (Linux only)
+//!   2. Rust `target/` dirs and frontend caches (`.svelte-kit`, `.vite`) under `~/Projects`
+//!      (immediately for merged/gone clean idle worktrees, or after the idle window)
+//!   3. Stale `/tmp/nix-*` (>24h) and `/tmp/*mutants*` (>3h) dirs (Linux only)
 //!   4. Nix profile generation pruning + `nix-collect-garbage`
 //!
 //! When invoked as root (via systemd or launchd), all operations inside the
@@ -40,7 +40,10 @@ use crate::constants::{
 };
 use crate::scan::{default_lock_path, stat_filesystem, worst_disk_usage};
 use crate::sys::{AdvisoryLock, ExecutionPrivilege};
-use crate::types::{AbsPath, BoundedErrors, CleanupMode, SafeProjectsDir, TimestampNs};
+use crate::types::{
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, RunErrorSeverity, SafeProjectsDir,
+    TargetAgePolicy, TimestampNs,
+};
 
 fn main() -> ExitCode {
     let args_os: Vec<OsString> = env::args_os().skip(1).collect();
@@ -235,12 +238,10 @@ fn run_cleanup_orchestrator(
         before.path.display(),
     ));
 
-    let target_age = effective_target_age(
-        args.target_age,
-        args.target_age_explicit,
-        before.used_percent,
-    );
-    if target_age != args.target_age {
+    let target_age = effective_target_age(args.target_age, before.used_percent);
+    if args.target_age == TargetAgePolicy::AdaptiveDefault
+        && target_age == AgeDurationNs::HIGH_USAGE_TARGET
+    {
         log(&format!(
             "disk usage {}% > {HIGH_USAGE_THRESHOLD_PERCENT}%; reducing non-merged target idle threshold to 2h",
             before.used_percent
@@ -304,8 +305,13 @@ fn run_cleanup_orchestrator(
         ));
     }
 
-    let has_phase_error = user_stats.has_phase_error || !nix_outcome.errors().is_empty();
-    let has_candidate_errors = !all_errors.is_empty();
+    let error_severity = if user_stats.has_phase_error || !nix_outcome.errors().is_empty() {
+        RunErrorSeverity::PhaseFailure
+    } else if !all_errors.is_empty() {
+        RunErrorSeverity::CandidateOnly
+    } else {
+        RunErrorSeverity::None
+    };
 
     if args.mode.is_dry_run() {
         let estimated_bytes = user_stats
@@ -331,7 +337,7 @@ fn run_cleanup_orchestrator(
             user_stats.targets_skipped_unreadable_count,
             format_bytes(estimated_bytes),
         ));
-        return decide_run_exit_code(args.mode, 0, has_candidate_errors, has_phase_error);
+        return decide_run_exit_code(args.mode, 0, error_severity);
     }
 
     let after = match stat_filesystem(&before.path) {
@@ -381,8 +387,7 @@ fn run_cleanup_orchestrator(
     decide_run_exit_code(
         args.mode,
         net_freed_bytes.max(tracked_freed_bytes),
-        has_candidate_errors,
-        has_phase_error,
+        error_severity,
     )
 }
 
