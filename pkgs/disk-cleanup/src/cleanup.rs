@@ -6,28 +6,30 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use crate::constants::{
-    CANDIDATES_MAX, DEAD_PATHS_COUNT_MAX, ENV_VARS_MAX, NANOS_PER_SECOND_U128,
-    NIX_ENV_LOG_LINES_MAX, NIX_ENV_TIMEOUT_SECONDS, NOTIFY_FREED_BYTES_MIN, NOTIFY_TIMEOUT_SECONDS,
-    SECONDS_PER_DAY, SECONDS_PER_HOUR, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
-    SUBPROCESS_STDERR_BYTES_MAX, TARGET_MTIME_DEPTH_MAX, USER_PHASE_TIMEOUT_SECONDS,
-    USER_PROFILES_MAX,
+    CANDIDATES_MAX, DEAD_PATHS_COUNT_MAX, ENV_VARS_MAX, HIGH_USAGE_THRESHOLD_PERCENT,
+    NANOS_PER_SECOND_U128, NIX_ENV_LOG_LINES_MAX, NIX_ENV_TIMEOUT_SECONDS, NOTIFY_FREED_BYTES_MIN,
+    NOTIFY_TIMEOUT_SECONDS, SECONDS_PER_DAY, SECONDS_PER_HOUR, SUBPROCESS_LINE_BYTES_MAX,
+    SUBPROCESS_OUTPUT_BYTES_MAX, SUBPROCESS_STDERR_BYTES_MAX, TARGET_MTIME_DEPTH_MAX,
+    USER_PHASE_TIMEOUT_SECONDS, USER_PROFILES_MAX,
 };
+use crate::git;
 use crate::ipc::{self, UserPhaseStats};
 use crate::process::{
     self, CommandOptions, CommandOutcome, PrivilegeDrop, ProcessExit, StderrConfig, StdoutCapture,
     StdoutConfig,
 };
 use crate::scan::{
-    DiskUsage, ProjectScanConfig, ProjectScanResult, TreeFreshness, inspect_open_tmp_tree,
-    is_cargo_target_dir, is_target_tombstone, latest_target_mtime_ns, parse_nix_tmp_pid,
+    BuildArtifactKind, CleanupReason, DiskUsage, ProjectScanConfig, ProjectScanResult,
+    TmpCandidate, TmpDirKind, TreeFreshness, inspect_open_tmp_tree, is_cargo_target_dir,
+    is_frontend_cache_dir, is_target_tombstone, latest_target_mtime_ns, parse_nix_tmp_pid,
     probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
 };
 use crate::sys::{
     self, CargoTargetLocks, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, NixGcAgeDays, NonRootAbsPath, RemovedBatch,
-    SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, NixGcAgeDays, NonRootAbsPath,
+    RemovedBatch, SafeProjectsDir, ThresholdPercent, TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -259,6 +261,42 @@ pub fn decide_trigger(
     }
 }
 
+/// Resolve the effective idle duration for non-merged worktrees/projects:
+/// default 24h, dropping to 2h when disk usage is above 90% (unless the caller
+/// explicitly overrode `--target-age-hours`).
+pub fn effective_target_age(
+    configured: AgeDurationNs,
+    explicit: bool,
+    used_percent: DiskPercent,
+) -> AgeDurationNs {
+    if !explicit && used_percent.get() > HIGH_USAGE_THRESHOLD_PERCENT {
+        AgeDurationNs::HIGH_USAGE_TARGET
+    } else {
+        configured
+    }
+}
+
+/// Compute the process exit code: exit 0 when the run freed space and only
+/// individual candidates failed; exit 1 on phase-level failures or when no
+/// space was freed despite candidate errors.
+pub const fn decide_run_exit_code(
+    mode: CleanupMode,
+    freed_bytes: u64,
+    has_candidate_errors: bool,
+    has_phase_error: bool,
+) -> i32 {
+    if has_phase_error {
+        return 1;
+    }
+    if !has_candidate_errors {
+        return 0;
+    }
+    match mode {
+        CleanupMode::Apply if freed_bytes > 0 => 0,
+        CleanupMode::Apply | CleanupMode::DryRun => 1,
+    }
+}
+
 /// Build the desktop notification payload if at least `NOTIFY_FREED_BYTES_MIN` was freed.
 pub fn build_notification(
     before: &DiskUsage,
@@ -308,6 +346,7 @@ pub fn run_user_phase(
         Duration::from_secs(USER_PHASE_TIMEOUT_SECONDS),
     ) else {
         let mut stats = UserPhaseStats::new(config.mode);
+        stats.has_phase_error = true;
         stats
             .errors
             .push_truncated("user phase skipped: total run timeout exhausted");
@@ -318,6 +357,7 @@ pub fn run_user_phase(
         Ok(path) => path,
         Err(err) => {
             let mut stats = UserPhaseStats::new(config.mode);
+            stats.has_phase_error = true;
             stats
                 .errors
                 .push_truncated(format!("user phase failed to locate executable: {err}"));
@@ -386,6 +426,7 @@ pub fn run_user_phase(
         Ok(drop_cfg) => drop_cfg,
         Err(err) => {
             let mut stats = UserPhaseStats::new(config.mode);
+            stats.has_phase_error = true;
             stats
                 .errors
                 .push_truncated(format!("user phase privilege drop setup failed: {err}"));
@@ -420,6 +461,7 @@ pub fn run_user_phase(
             Ok(stats) => stats,
             Err(err) => {
                 let mut stats = UserPhaseStats::new(config.mode);
+                stats.has_phase_error = true;
                 stats
                     .errors
                     .push_truncated(format!("failed to parse user phase output: {err}"));
@@ -432,6 +474,7 @@ pub fn run_user_phase(
             ..
         } => {
             let mut stats = UserPhaseStats::new(config.mode);
+            stats.has_phase_error = true;
             stats
                 .errors
                 .push_truncated("user phase IPC output exceeded byte limit");
@@ -447,6 +490,7 @@ pub fn run_user_phase(
                 .failure_detail()
                 .expect("non-success CommandOutcome always has failure_detail");
             let mut stats = UserPhaseStats::new(config.mode);
+            stats.has_phase_error = true;
             stats
                 .errors
                 .push_truncated(format!("user phase failed: {detail}"));
@@ -525,17 +569,32 @@ pub fn log_user_dry_run(
     }
 
     for candidate in &scan.target_candidates {
-        let age = format_age(now_ns.age_since(candidate.mtime_latest_ns));
         let size_text = format_bytes(candidate.size_bytes);
+        let label = match candidate.kind {
+            BuildArtifactKind::CargoTarget => "Rust target/",
+            BuildArtifactKind::FrontendCache => "frontend cache",
+        };
+        let reason_text = match &candidate.reason {
+            CleanupReason::MergedWorktree { .. } => "merged worktree".to_string(),
+            CleanupReason::Idle { mtime_latest_ns } => {
+                format!("idle {}", format_age(now_ns.age_since(*mtime_latest_ns)))
+            }
+        };
         log(&format!(
-            "[dry-run] would remove Rust target/: {} ({size_text}, idle {age})",
+            "[dry-run] would remove {label}: {} ({size_text}, {reason_text})",
             candidate.path.display()
         ));
-        stats.targets_removed.record(candidate.size_bytes);
+        match candidate.kind {
+            BuildArtifactKind::CargoTarget => stats.targets_removed.record(candidate.size_bytes),
+            BuildArtifactKind::FrontendCache => {
+                stats.frontend_caches_removed.record(candidate.size_bytes)
+            }
+        }
     }
 
     if !profiles.is_empty() {
         if process::find_executable_in_path("nix-env").is_none() {
+            stats.has_phase_error = true;
             stats.errors.push_truncated("nix-env not found on PATH");
         } else {
             for profile in profiles {
@@ -651,108 +710,143 @@ pub fn apply_user_cleanup(
         );
     }
 
+    let git_bin = process::find_executable_in_path("git");
+
     for candidate in &scan.target_candidates {
-        // Acquire and HOLD every Cargo lock under `target/` across marker re-verification,
-        // the mtime re-check, and the rename to a tombstone, so no build is running when
-        // `target/` leaves Cargo's path. A build that starts afterwards gets a fresh `target/`.
-        let held_cargo_locks = match probe_cargo_target_locks(&candidate.path) {
-            CargoTargetLocks::Held(locks) => locks,
-            CargoTargetLocks::Locked
-            | CargoTargetLocks::SymlinkOrUnreadable(_)
-            | CargoTargetLocks::UnexpectedError(_)
-            | CargoTargetLocks::LimitExceeded => {
-                stats.targets_skipped_active_count += 1;
-                log(&format!(
-                    "skipped Rust target/ (build started or lock unreadable): {}",
-                    candidate.path.display()
-                ));
-                continue;
-            }
-        };
-
-        if !is_cargo_target_dir(&candidate.path) {
-            log(&format!(
-                "skipped Rust target/ (no longer a Cargo target): {}",
-                candidate.path.display()
-            ));
-            continue;
-        }
-
-        let refreshed_mtime_ns = match latest_target_mtime_ns(
-            &candidate.path,
-            cutoffs.target_mtime_max_ns(),
-            TARGET_MTIME_DEPTH_MAX,
-        ) {
-            TreeFreshness::Stale(mtime_ns) => mtime_ns,
-            TreeFreshness::Recent => {
-                stats.targets_skipped_recent_count += 1;
-                log(&format!(
-                    "skipped Rust target/ (modified during scan): {}",
-                    candidate.path.display()
-                ));
-                continue;
-            }
-            TreeFreshness::Unreadable(err) => {
-                stats.targets_skipped_unreadable_count += 1;
-                log(&format!(
-                    "warning: skipped Rust target/ (unreadable during re-check): {} ({err})",
-                    candidate.path.display()
-                ));
-                continue;
-            }
-            TreeFreshness::LimitExceeded => {
-                stats.targets_skipped_unreadable_count += 1;
-                log(&format!(
-                    "warning: skipped Rust target/ (walk limit exceeded during re-check): {}",
-                    candidate.path.display()
-                ));
-                continue;
-            }
-        };
-
-        let age = format_age(cutoffs.now_ns().age_since(refreshed_mtime_ns));
         let size_text = format_bytes(candidate.size_bytes);
-        let opened = match OpenedRmtreeDir::open_under(projects_dir.as_abs(), &candidate.path) {
-            Ok(Some(opened)) => opened,
-            Ok(None) => continue,
-            Err(err) => {
-                stats
-                    .errors
-                    .push_truncated(format!("rmtree {}: {err}", candidate.path.display()));
-                continue;
+
+        match candidate.kind {
+            BuildArtifactKind::CargoTarget => {
+                // Acquire and HOLD every Cargo lock under `target/` across marker re-verification,
+                // eligibility re-check, and the rename to a tombstone, so no build is running when
+                // `target/` leaves Cargo's path. A build that starts afterwards gets a fresh `target/`.
+                let held_cargo_locks = match probe_cargo_target_locks(&candidate.path) {
+                    CargoTargetLocks::Held(locks) => locks,
+                    CargoTargetLocks::Locked
+                    | CargoTargetLocks::SymlinkOrUnreadable(_)
+                    | CargoTargetLocks::UnexpectedError(_)
+                    | CargoTargetLocks::LimitExceeded => {
+                        stats.targets_skipped_active_count += 1;
+                        log(&format!(
+                            "skipped Rust target/ (build started or lock unreadable): {}",
+                            candidate.path.display()
+                        ));
+                        continue;
+                    }
+                };
+
+                if !is_cargo_target_dir(&candidate.path) {
+                    log(&format!(
+                        "skipped Rust target/ (no longer a Cargo target): {}",
+                        candidate.path.display()
+                    ));
+                    continue;
+                }
+
+                let Some(reason_text) = recheck_candidate_eligibility(
+                    &candidate.path,
+                    "Rust target/",
+                    &candidate.reason,
+                    git_bin.as_deref(),
+                    cutoffs,
+                    &mut stats,
+                ) else {
+                    continue;
+                };
+
+                let opened =
+                    match OpenedRmtreeDir::open_under(projects_dir.as_abs(), &candidate.path) {
+                        Ok(Some(opened)) => opened,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            stats.errors.push_truncated(format!(
+                                "rmtree {}: {err}",
+                                candidate.path.display()
+                            ));
+                            continue;
+                        }
+                    };
+                let tombstone = match opened.rename_to_tombstone(&held_cargo_locks) {
+                    Ok(tombstone) => tombstone,
+                    Err(err) => {
+                        stats.errors.push_truncated(format!(
+                            "rename {} to tombstone: {err}",
+                            candidate.path.display()
+                        ));
+                        continue;
+                    }
+                };
+                let tombstone_path = tombstone.display_path().clone();
+                match tombstone.remove_all() {
+                    Ok(()) => {
+                        log(&format!(
+                            "removed Rust target/: {} ({size_text}, {reason_text})",
+                            candidate.path.display()
+                        ));
+                        stats.targets_removed.record(candidate.size_bytes);
+                    }
+                    Err(err) => {
+                        stats.errors.push_truncated(format!(
+                            "rmtree {}: {err} (left for the next run)",
+                            tombstone_path.display()
+                        ));
+                    }
+                }
+                drop(held_cargo_locks);
             }
-        };
-        let tombstone = match opened.rename_to_tombstone(&held_cargo_locks) {
-            Ok(tombstone) => tombstone,
-            Err(err) => {
-                stats.errors.push_truncated(format!(
-                    "rename {} to tombstone: {err}",
-                    candidate.path.display()
-                ));
-                continue;
-            }
-        };
-        let tombstone_path = tombstone.display_path().clone();
-        match tombstone.remove_all() {
-            Ok(()) => {
-                log(&format!(
-                    "removed Rust target/: {} ({size_text}, idle {age})",
-                    candidate.path.display()
-                ));
-                stats.targets_removed.record(candidate.size_bytes);
-            }
-            Err(err) => {
-                stats.errors.push_truncated(format!(
-                    "rmtree {}: {err} (left for the next run)",
-                    tombstone_path.display()
-                ));
+            BuildArtifactKind::FrontendCache => {
+                if !is_frontend_cache_dir(&candidate.path) {
+                    log(&format!(
+                        "skipped frontend cache (no longer a valid cache dir): {}",
+                        candidate.path.display()
+                    ));
+                    continue;
+                }
+
+                let Some(reason_text) = recheck_candidate_eligibility(
+                    &candidate.path,
+                    "frontend cache",
+                    &candidate.reason,
+                    git_bin.as_deref(),
+                    cutoffs,
+                    &mut stats,
+                ) else {
+                    continue;
+                };
+
+                let opened =
+                    match OpenedRmtreeDir::open_under(projects_dir.as_abs(), &candidate.path) {
+                        Ok(Some(opened)) => opened,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            stats.errors.push_truncated(format!(
+                                "rmtree {}: {err}",
+                                candidate.path.display()
+                            ));
+                            continue;
+                        }
+                    };
+                match opened.remove_all() {
+                    Ok(()) => {
+                        log(&format!(
+                            "removed frontend cache: {} ({size_text}, {reason_text})",
+                            candidate.path.display()
+                        ));
+                        stats.frontend_caches_removed.record(candidate.size_bytes);
+                    }
+                    Err(err) => {
+                        stats
+                            .errors
+                            .push_truncated(format!("rmtree {}: {err}", candidate.path.display()));
+                    }
+                }
             }
         }
-        drop(held_cargo_locks);
     }
 
     if !profiles.is_empty() {
         let Some(nix_env) = process::find_executable_in_path("nix-env") else {
+            stats.has_phase_error = true;
             stats.errors.push_truncated("nix-env not found on PATH");
             return stats;
         };
@@ -761,6 +855,7 @@ pub fn apply_user_cleanup(
             let Some(timeout) =
                 remaining_budget(deadline, Duration::from_secs(NIX_ENV_TIMEOUT_SECONDS))
             else {
+                stats.has_phase_error = true;
                 stats.errors.push_truncated(format!(
                     "nix-env {}: timeout budget exhausted",
                     profile.display()
@@ -803,6 +898,7 @@ pub fn apply_user_cleanup(
             );
 
             if let Some(detail) = outcome.failure_detail() {
+                stats.has_phase_error = true;
                 stats
                     .errors
                     .push_truncated(format!("nix-env {}: {detail}", profile.display()));
@@ -815,16 +911,102 @@ pub fn apply_user_cleanup(
     stats
 }
 
-/// Remove stale `/tmp/nix-*` shell and build directories (Linux only).
+fn recheck_candidate_eligibility(
+    candidate_path: &NonRootAbsPath,
+    label: &str,
+    reason: &CleanupReason,
+    git_bin: Option<&std::path::Path>,
+    cutoffs: UserCleanupCutoffs,
+    stats: &mut UserPhaseStats,
+) -> Option<String> {
+    match reason {
+        CleanupReason::MergedWorktree { worktree } => {
+            let Some(git_path) = git_bin else {
+                stats.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} (git unavailable during re-check): {}",
+                    candidate_path.display()
+                ));
+                return None;
+            };
+            if !git::is_worktree_clean(git_path, worktree) {
+                stats.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} (worktree became dirty during scan): {}",
+                    candidate_path.display()
+                ));
+                return None;
+            }
+            match sys::is_dir_busy(worktree) {
+                Ok(false) => Some("merged worktree".to_string()),
+                Ok(true) => {
+                    stats.targets_skipped_active_count += 1;
+                    log(&format!(
+                        "skipped {label} (process entered worktree during scan): {}",
+                        candidate_path.display()
+                    ));
+                    None
+                }
+                Err(err) => {
+                    stats.targets_skipped_active_count += 1;
+                    log(&format!(
+                        "warning: skipped {label} (process check failed during re-check): {} ({err})",
+                        candidate_path.display()
+                    ));
+                    None
+                }
+            }
+        }
+        CleanupReason::Idle { .. } => match latest_target_mtime_ns(
+            candidate_path,
+            cutoffs.target_mtime_max_ns(),
+            TARGET_MTIME_DEPTH_MAX,
+        ) {
+            TreeFreshness::Stale(mtime_ns) => {
+                let age = format_age(cutoffs.now_ns().age_since(mtime_ns));
+                Some(format!("idle {age}"))
+            }
+            TreeFreshness::Recent => {
+                stats.targets_skipped_recent_count += 1;
+                log(&format!(
+                    "skipped {label} (modified during scan): {}",
+                    candidate_path.display()
+                ));
+                None
+            }
+            TreeFreshness::Unreadable(err) => {
+                stats.targets_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped {label} (unreadable during re-check): {} ({err})",
+                    candidate_path.display()
+                ));
+                None
+            }
+            TreeFreshness::LimitExceeded => {
+                stats.targets_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped {label} (walk limit exceeded during re-check): {}",
+                    candidate_path.display()
+                ));
+                None
+            }
+        },
+    }
+}
+
+/// Remove stale `/tmp/nix-*`, `/tmp/cargo-mutants-*`, and `/tmp/*-mutants-target`
+/// directories (Linux only).
 pub fn clean_nix_tmp_dirs(
     tmp_dir: &NonRootAbsPath,
     tmp_age: AgeDurationNs,
+    mutants_tmp_age: AgeDurationNs,
     mode: CleanupMode,
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
 ) -> TmpCleanupStats {
-    let cutoff_ns = tmp_age.cutoff_before(now_ns);
-    let scan = scan_stale_nix_tmp_dirs(tmp_dir, tmp_age, now_ns, owner_filter_uid);
+    let nix_cutoff_ns = tmp_age.cutoff_before(now_ns);
+    let mutants_cutoff_ns = mutants_tmp_age.cutoff_before(now_ns);
+    let scan = scan_stale_nix_tmp_dirs(tmp_dir, tmp_age, mutants_tmp_age, now_ns, owner_filter_uid);
     let mut stats = TmpCleanupStats {
         dirs_removed: RemovedBatch::None,
         dirs_skipped_active_count: scan.dirs_skipped_active_count,
@@ -837,7 +1019,8 @@ pub fn clean_nix_tmp_dirs(
         tmp_dir,
         &scan.stale_dirs,
         mode,
-        cutoff_ns,
+        nix_cutoff_ns,
+        mutants_cutoff_ns,
         owner_filter_uid,
         &mut stats,
     );
@@ -848,7 +1031,7 @@ pub fn clean_nix_tmp_dirs(
             CleanupMode::Apply => "removed",
         };
         log(&format!(
-            "{verb} {count} stale {}/nix-* dir(s) ({})",
+            "{verb} {count} stale {} dir(s) ({})",
             tmp_dir.display(),
             format_bytes(freed_bytes)
         ));
@@ -857,29 +1040,54 @@ pub fn clean_nix_tmp_dirs(
     stats
 }
 
-/// Apply deletion (or dry-run tally) over discovered stale `/tmp/nix-*` directories.
+/// Apply deletion (or dry-run tally) over discovered stale `/tmp` directories.
 pub fn remove_stale_tmp_dirs(
     tmp_root: &NonRootAbsPath,
-    stale_dirs: &[(NonRootAbsPath, u64)],
+    stale_dirs: &[TmpCandidate],
     mode: CleanupMode,
-    cutoff_ns: i128,
+    nix_cutoff_ns: i128,
+    mutants_cutoff_ns: i128,
     owner_filter_uid: Option<u32>,
     stats: &mut TmpCleanupStats,
 ) {
     assert!(stale_dirs.len() <= CANDIDATES_MAX);
     if mode.is_dry_run() {
-        for &(_, size_bytes) in stale_dirs {
-            stats.dirs_removed.record(size_bytes);
+        for candidate in stale_dirs {
+            stats.dirs_removed.record(candidate.size_bytes);
         }
         return;
     }
 
-    for (entry_path, size_bytes) in stale_dirs {
+    for candidate in stale_dirs {
+        let entry_path = &candidate.path;
         let entry_name = entry_path.file_name();
-        if parse_nix_tmp_pid(&entry_name).is_some_and(sys::is_pid_alive) {
-            stats.dirs_skipped_active_count += 1;
-            continue;
-        }
+        let cutoff_ns = match candidate.kind {
+            TmpDirKind::Nix => {
+                if parse_nix_tmp_pid(&entry_name).is_some_and(sys::is_pid_alive) {
+                    stats.dirs_skipped_active_count += 1;
+                    continue;
+                }
+                nix_cutoff_ns
+            }
+            TmpDirKind::Mutants => {
+                match sys::is_dir_busy(entry_path) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        stats.dirs_skipped_active_count += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        stats.dirs_skipped_active_count += 1;
+                        log(&format!(
+                            "warning: skipped {} (process check failed during re-check): {err}",
+                            entry_path.display()
+                        ));
+                        continue;
+                    }
+                }
+                mutants_cutoff_ns
+            }
+        };
 
         // Pin the candidate directory via `O_DIRECTORY | O_NOFOLLOW`, verify ownership
         // and recency on that exact `dirfd`, then delete the same pinned inode without
@@ -937,9 +1145,27 @@ pub fn remove_stale_tmp_dirs(
             }
         }
 
+        if candidate.kind == TmpDirKind::Mutants {
+            match sys::is_dir_busy(entry_path) {
+                Ok(false) => {}
+                Ok(true) => {
+                    stats.dirs_skipped_active_count += 1;
+                    continue;
+                }
+                Err(err) => {
+                    stats.dirs_skipped_active_count += 1;
+                    log(&format!(
+                        "warning: skipped {} (process check failed before delete): {err}",
+                        entry_path.display()
+                    ));
+                    continue;
+                }
+            }
+        }
+
         match opened.remove_all() {
             Ok(()) => {
-                stats.dirs_removed.record(*size_bytes);
+                stats.dirs_removed.record(candidate.size_bytes);
             }
             Err(err) => {
                 stats
@@ -1261,7 +1487,7 @@ pub fn build_summary_parts(
     nix_outcome: &NixGcOutcome,
     tmp_stats: &TmpCleanupStats,
 ) -> Vec<String> {
-    let mut parts = Vec::with_capacity(4);
+    let mut parts = Vec::with_capacity(5);
     if user_stats.result_links_removed_count > 0 {
         parts.push(format!(
             "{} stale result link(s)",
@@ -1274,16 +1500,22 @@ pub fn build_summary_parts(
             format_bytes(freed_bytes)
         ));
     }
+    if let RemovedBatch::Some { count, freed_bytes } = user_stats.frontend_caches_removed {
+        parts.push(format!(
+            "{count} frontend cache dir(s) ({})",
+            format_bytes(freed_bytes)
+        ));
+    }
     if let RemovedBatch::Some { count, freed_bytes } = tmp_stats.dirs_removed {
         parts.push(format!(
-            "{count} /tmp/nix-* dir(s) ({})",
+            "{count} /tmp dir(s) ({})",
             format_bytes(freed_bytes)
         ));
     }
     if let RemovedBatch::Some { freed_bytes, .. } = nix_outcome.reclaimed() {
         parts.push(format!("Nix GC ({})", format_bytes(freed_bytes)));
     }
-    assert!(parts.len() <= 4);
+    assert!(parts.len() <= 5);
     parts
 }
 

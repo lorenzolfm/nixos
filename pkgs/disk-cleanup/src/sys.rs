@@ -3,23 +3,24 @@
 //! All `unsafe` FFI interactions live in this module so the rest of the crate stays
 //! safe Rust with strongly typed boundaries.
 
-use std::ffi::{CStr, OsString};
+use std::collections::HashSet;
+use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 
 use crate::constants::{
-    CARGO_LOCK_DEPTH_MAX, CARGO_LOCK_DIRS_MAX, CARGO_LOCK_FILE_NAMES, NANOS_PER_SECOND,
-    PASSWD_BUFFER_BYTES_INITIAL, PASSWD_BUFFER_BYTES_MAX, RMDIR_BATCH_MAX, TARGET_TOMBSTONE_NAME,
-    TREE_WALK_ENTRIES_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
+    CANDIDATES_MAX, CARGO_LOCK_DEPTH_MAX, CARGO_LOCK_DIRS_MAX, CARGO_LOCK_FILE_NAMES,
+    NANOS_PER_SECOND, PASSWD_BUFFER_BYTES_INITIAL, PASSWD_BUFFER_BYTES_MAX, RMDIR_BATCH_MAX,
+    TARGET_TOMBSTONE_NAME, TREE_WALK_ENTRIES_MAX, USER_GROUPS_MAX, WALK_DEPTH_MAX,
 };
 use crate::types::{AbsPath, EntryName, NonRootAbsPath, UserName};
 
@@ -1965,5 +1966,202 @@ fn clear_errno() {
     // SAFETY: `__errno_location()` returns a valid thread-local errno pointer on Linux.
     unsafe {
         *libc::__errno_location() = 0;
+    }
+}
+
+/// Return whether any other process currently has its `cwd`, `exe`, or an open
+/// file descriptor pointing to `dir` or any path beneath it.
+pub fn is_dir_busy(dir: &NonRootAbsPath) -> io::Result<bool> {
+    let busy = find_busy_directories(std::slice::from_ref(dir))?;
+    Ok(busy.contains(&0))
+}
+
+/// Inspect live processes in one pass and return indices into `dirs` that are
+/// currently referenced by another process (`cwd`, `exe`, or open `fd`).
+///
+/// Always skips the current process (`std::process::id()`) so descriptors opened
+/// by `disk-cleanup` itself do not self-trigger. Fails closed with `Err` if the
+/// OS process table cannot be inspected.
+pub fn find_busy_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
+    assert!(
+        dirs.len() <= CANDIDATES_MAX,
+        "dirs count {} exceeds CANDIDATES_MAX ({CANDIDATES_MAX})",
+        dirs.len()
+    );
+    if dirs.is_empty() {
+        return Ok(HashSet::new());
+    }
+
+    let targets: Vec<PathBuf> = dirs
+        .iter()
+        .map(|dir| fs::canonicalize(dir.as_path()).unwrap_or_else(|_| dir.as_path().to_path_buf()))
+        .collect();
+
+    find_busy_directories_platform(&targets)
+}
+
+#[cfg(target_os = "linux")]
+fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
+    use crate::constants::{PROC_FDS_PER_PID_MAX, PROC_PIDS_MAX};
+
+    let mut busy: HashSet<usize> = HashSet::new();
+    let self_pid = std::process::id();
+    let proc_entries = fs::read_dir("/proc")?;
+
+    let mut pids_seen_count: usize = 0;
+    for entry_result in proc_entries {
+        pids_seen_count = pids_seen_count.saturating_add(1);
+        if pids_seen_count > PROC_PIDS_MAX {
+            break;
+        }
+        if busy.len() == targets.len() {
+            break;
+        }
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(pid) = parse_ascii_pid(file_name.as_os_str()) else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+
+        let pid_path = entry.path();
+        if let Ok(cwd) = fs::read_link(pid_path.join("cwd")) {
+            mark_matching_targets(strip_deleted_suffix(cwd.as_os_str()), targets, &mut busy);
+            if busy.len() == targets.len() {
+                break;
+            }
+        }
+        if let Ok(exe) = fs::read_link(pid_path.join("exe")) {
+            mark_matching_targets(strip_deleted_suffix(exe.as_os_str()), targets, &mut busy);
+            if busy.len() == targets.len() {
+                break;
+            }
+        }
+
+        let Ok(fd_entries) = fs::read_dir(pid_path.join("fd")) else {
+            continue;
+        };
+        let mut fds_seen_count: usize = 0;
+        for fd_result in fd_entries {
+            fds_seen_count = fds_seen_count.saturating_add(1);
+            if fds_seen_count > PROC_FDS_PER_PID_MAX {
+                break;
+            }
+            if busy.len() == targets.len() {
+                break;
+            }
+            let Ok(fd_entry) = fd_result else {
+                continue;
+            };
+            let Ok(fd_target) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            if fd_target.as_os_str().as_bytes().first() != Some(&b'/') {
+                continue;
+            }
+            mark_matching_targets(
+                strip_deleted_suffix(fd_target.as_os_str()),
+                targets,
+                &mut busy,
+            );
+        }
+    }
+
+    Ok(busy)
+}
+
+#[cfg(target_os = "macos")]
+fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
+    use std::time::Duration;
+
+    use crate::constants::{LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS};
+    use crate::process::{self, CommandOptions, StderrConfig, StdoutConfig};
+
+    let stream_lines_max =
+        NonZeroU64::new(LSOF_STREAM_LINES_MAX).expect("LSOF_STREAM_LINES_MAX > 0");
+    let options = CommandOptions {
+        program: OsString::from("/usr/sbin/lsof"),
+        args: vec![
+            OsString::from("-n"),
+            OsString::from("-P"),
+            OsString::from("-F"),
+            OsString::from("pn"),
+        ],
+        timeout: Duration::from_secs(LSOF_TIMEOUT_SECONDS),
+        env_override: None,
+        privilege_drop: None,
+        stream_lines_max,
+    };
+
+    let self_pid = std::process::id();
+    let mut current_pid: Option<u32> = None;
+    let mut busy: HashSet<usize> = HashSet::new();
+
+    let outcome = process::run_command_streaming(
+        &options,
+        StdoutConfig::StreamOnly {
+            on_line: Some(|line: &str| {
+                if busy.len() == targets.len() {
+                    return;
+                }
+                if let Some(pid_text) = line.strip_prefix('p') {
+                    current_pid = pid_text.trim().parse::<u32>().ok();
+                } else if let Some(path_text) = line.strip_prefix('n')
+                    && current_pid != Some(self_pid)
+                    && path_text.starts_with('/')
+                {
+                    mark_matching_targets(Path::new(path_text), targets, &mut busy);
+                }
+            }),
+        },
+        StderrConfig::<fn(&str)>::Piped {
+            tail_bytes_max: 4096,
+            on_line: None,
+        },
+    );
+
+    if let Some(detail) = outcome.failure_detail() {
+        return Err(io::Error::other(format!("lsof failed: {detail}")));
+    }
+    Ok(busy)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn find_busy_directories_platform(_targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process directory inspection is not supported on this platform",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_ascii_pid(name: &OsStr) -> Option<u32> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn strip_deleted_suffix(raw: &OsStr) -> &Path {
+    let bytes = raw.as_bytes();
+    let stripped = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+    Path::new(OsStr::from_bytes(stripped))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], busy: &mut HashSet<usize>) {
+    for (index, dir) in targets.iter().enumerate() {
+        if busy.contains(&index) {
+            continue;
+        }
+        if candidate == dir.as_path() || candidate.starts_with(dir.as_path()) {
+            busy.insert(index);
+        }
     }
 }

@@ -15,10 +15,12 @@ pub struct UserPhaseStats {
     pub mode: CleanupMode,
     pub result_links_removed_count: u64,
     pub targets_removed: RemovedBatch,
+    pub frontend_caches_removed: RemovedBatch,
     pub targets_skipped_active_count: u64,
     pub targets_skipped_recent_count: u64,
     pub targets_skipped_unreadable_count: u64,
     pub user_profiles_pruned_count: u64,
+    pub has_phase_error: bool,
     pub errors: BoundedErrors,
 }
 
@@ -28,10 +30,12 @@ impl UserPhaseStats {
             mode,
             result_links_removed_count: 0,
             targets_removed: RemovedBatch::None,
+            frontend_caches_removed: RemovedBatch::None,
             targets_skipped_active_count: 0,
             targets_skipped_recent_count: 0,
             targets_skipped_unreadable_count: 0,
             user_profiles_pruned_count: 0,
+            has_phase_error: false,
             errors: BoundedErrors::new(),
         }
     }
@@ -39,19 +43,22 @@ impl UserPhaseStats {
 
 /// Serialize `UserPhaseStats` to a compact RFC 8259 JSON object.
 pub fn encode_user_phase_stats_json(stats: &UserPhaseStats) -> String {
-    let mut out = String::with_capacity(320);
+    let mut out = String::with_capacity(420);
     out.push('{');
     write!(
         out,
-        "\"mode\":\"{}\",\"result_links_removed_count\":{},\"targets_removed_count\":{},\"targets_freed_bytes\":{},\"targets_skipped_active_count\":{},\"targets_skipped_recent_count\":{},\"targets_skipped_unreadable_count\":{},\"user_profiles_pruned_count\":{},\"errors_dropped_count\":{},\"errors\":[",
+        "\"mode\":\"{}\",\"result_links_removed_count\":{},\"targets_removed_count\":{},\"targets_freed_bytes\":{},\"frontend_caches_removed_count\":{},\"frontend_caches_freed_bytes\":{},\"targets_skipped_active_count\":{},\"targets_skipped_recent_count\":{},\"targets_skipped_unreadable_count\":{},\"user_profiles_pruned_count\":{},\"has_phase_error\":{},\"errors_dropped_count\":{},\"errors\":[",
         stats.mode.as_ipc_str(),
         stats.result_links_removed_count,
         stats.targets_removed.count(),
         stats.targets_removed.freed_bytes(),
+        stats.frontend_caches_removed.count(),
+        stats.frontend_caches_removed.freed_bytes(),
         stats.targets_skipped_active_count,
         stats.targets_skipped_recent_count,
         stats.targets_skipped_unreadable_count,
         stats.user_profiles_pruned_count,
+        stats.has_phase_error,
         stats.errors.dropped_count(),
     )
     .expect("writing to String is infallible");
@@ -92,14 +99,17 @@ pub fn parse_user_phase_stats_json(
     let mut result_links_removed_count: u64 = 0;
     let mut targets_removed_count: u64 = 0;
     let mut targets_freed_bytes: u64 = 0;
+    let mut frontend_caches_removed_count: u64 = 0;
+    let mut frontend_caches_freed_bytes: u64 = 0;
     let mut targets_skipped_active_count: u64 = 0;
     let mut targets_skipped_recent_count: u64 = 0;
     let mut targets_skipped_unreadable_count: u64 = 0;
     let mut user_profiles_pruned_count: u64 = 0;
+    let mut has_phase_error = false;
     let mut errors_dropped_count: u64 = 0;
     let mut error_items: Vec<ErrorMessage> = Vec::new();
 
-    const EXPECTED_KEYS_COUNT: usize = 10;
+    const EXPECTED_KEYS_COUNT: usize = 13;
     const ALL_KEYS_MASK: u16 = (1 << EXPECTED_KEYS_COUNT) - 1;
     let mut seen_keys_mask: u16 = 0;
 
@@ -107,7 +117,7 @@ pub fn parse_user_phase_stats_json(
     if cursor.peek() == Some(b'}') {
         cursor.advance();
     } else {
-        // Bounded loop: exactly 10 expected keys; anything beyond is invalid.
+        // Bounded loop: exactly 13 expected keys; anything beyond is invalid.
         for field_index in 0..=EXPECTED_KEYS_COUNT {
             if field_index >= EXPECTED_KEYS_COUNT {
                 return Err("user phase payload has too many keys".to_string());
@@ -136,29 +146,41 @@ pub fn parse_user_phase_stats_json(
                     targets_freed_bytes = cursor.parse_u64(&key)?;
                     3
                 }
+                "frontend_caches_removed_count" => {
+                    frontend_caches_removed_count = cursor.parse_u64(&key)?;
+                    4
+                }
+                "frontend_caches_freed_bytes" => {
+                    frontend_caches_freed_bytes = cursor.parse_u64(&key)?;
+                    5
+                }
                 "targets_skipped_active_count" => {
                     targets_skipped_active_count = cursor.parse_u64(&key)?;
-                    4
+                    6
                 }
                 "targets_skipped_recent_count" => {
                     targets_skipped_recent_count = cursor.parse_u64(&key)?;
-                    5
+                    7
                 }
                 "targets_skipped_unreadable_count" => {
                     targets_skipped_unreadable_count = cursor.parse_u64(&key)?;
-                    6
+                    8
                 }
                 "user_profiles_pruned_count" => {
                     user_profiles_pruned_count = cursor.parse_u64(&key)?;
-                    7
+                    9
+                }
+                "has_phase_error" => {
+                    has_phase_error = cursor.parse_bool(&key)?;
+                    10
                 }
                 "errors_dropped_count" => {
                     errors_dropped_count = cursor.parse_u64(&key)?;
-                    8
+                    11
                 }
                 "errors" => {
                     error_items = cursor.parse_error_array()?;
-                    9
+                    12
                 }
                 _ => return Err(format!("unexpected user phase payload key: {key:?}")),
             };
@@ -200,16 +222,24 @@ pub fn parse_user_phase_stats_json(
 
     let targets_removed = RemovedBatch::from_parts(targets_removed_count, targets_freed_bytes)
         .map_err(|_| "targets_freed_bytes must be 0 when no targets were removed".to_string())?;
+    let frontend_caches_removed =
+        RemovedBatch::from_parts(frontend_caches_removed_count, frontend_caches_freed_bytes)
+            .map_err(|_| {
+                "frontend_caches_freed_bytes must be 0 when no frontend caches were removed"
+                    .to_string()
+            })?;
     let errors = BoundedErrors::from_parts(error_items, errors_dropped_count)?;
 
     Ok(UserPhaseStats {
         mode: parsed_mode,
         result_links_removed_count,
         targets_removed,
+        frontend_caches_removed,
         targets_skipped_active_count,
         targets_skipped_recent_count,
         targets_skipped_unreadable_count,
         user_profiles_pruned_count,
+        has_phase_error,
         errors,
     })
 }
@@ -281,6 +311,24 @@ impl<'a> JsonCursor<'a> {
             Ok(())
         } else {
             Err(message.to_string())
+        }
+    }
+
+    fn parse_bool(&mut self, field_name: &str) -> Result<bool, String> {
+        assert!(!field_name.is_empty(), "field_name must be non-empty");
+        assert!(self.offset <= self.text.len());
+        let tail = self
+            .text
+            .get(self.offset..)
+            .ok_or_else(|| format!("slice error parsing {field_name:?}"))?;
+        if tail.starts_with("true") {
+            self.offset = self.offset.saturating_add(4);
+            Ok(true)
+        } else if tail.starts_with("false") {
+            self.offset = self.offset.saturating_add(5);
+            Ok(false)
+        } else {
+            Err(format!("invalid boolean field {field_name:?}"))
         }
     }
 

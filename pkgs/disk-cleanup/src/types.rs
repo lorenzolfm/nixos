@@ -437,6 +437,10 @@ impl DiskPercent {
         }
     }
 
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
     pub const fn is_below(self, threshold: ThresholdPercent) -> bool {
         self.0 < threshold.get()
     }
@@ -455,7 +459,9 @@ pub struct AgeDurationNs(u128);
 impl AgeDurationNs {
     pub const DEFAULT_RESULT: Self = Self(7 * SECONDS_PER_DAY_U128 * NANOS_PER_SECOND_U128);
     pub const DEFAULT_TARGET: Self = Self(24 * SECONDS_PER_HOUR_U128 * NANOS_PER_SECOND_U128);
+    pub const HIGH_USAGE_TARGET: Self = Self(2 * SECONDS_PER_HOUR_U128 * NANOS_PER_SECOND_U128);
     pub const DEFAULT_TMP: Self = Self(24 * SECONDS_PER_HOUR_U128 * NANOS_PER_SECOND_U128);
+    pub const DEFAULT_MUTANTS_TMP: Self = Self(3 * SECONDS_PER_HOUR_U128 * NANOS_PER_SECOND_U128);
 
     pub fn try_from_ns(ns: u128) -> Result<Self, String> {
         if ns <= AGE_DURATION_NS_MAX {

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use crate::cleanup::{
     NixGcOutcome, TmpCleanupStats, TriggerDecision, UserCleanupCutoffs, UserPhaseConfig,
     apply_user_cleanup, build_notification, build_summary_parts, clean_nix_tmp_dirs,
-    decide_trigger, format_age, format_bytes, parse_nix_gc_freed_line, remove_stale_tmp_dirs,
-    run_user_phase_in_process, try_parse_size_to_bytes,
+    decide_run_exit_code, decide_trigger, effective_target_age, format_age, format_bytes,
+    parse_nix_gc_freed_line, remove_stale_tmp_dirs, run_user_phase_in_process,
+    try_parse_size_to_bytes,
 };
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
@@ -27,9 +28,9 @@ use crate::process::{
     StdoutConfig, run_command_streaming,
 };
 use crate::scan::{
-    DiskUsage, ProjectScanConfig, TreeFreshness, compute_disk_usage, default_lock_path,
-    inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns, parse_nix_tmp_pid,
-    probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs,
+    DiskUsage, ProjectScanConfig, TmpCandidate, TmpDirKind, TreeFreshness, compute_disk_usage,
+    default_lock_path, inspect_tmp_tree, is_cargo_target_dir, latest_target_mtime_ns,
+    parse_nix_tmp_pid, probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
     self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
@@ -494,6 +495,7 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
     let stats = clean_nix_tmp_dirs(
         &tmp_dir,
         AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
         CleanupMode::Apply,
         fx.now_ns,
         None,
@@ -702,8 +704,20 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
     let mut stats = TmpCleanupStats::default();
     remove_stale_tmp_dirs(
         &tmp_dir,
-        &[(first_swapped.clone(), 4096), (second_real.clone(), 4096)],
+        &[
+            TmpCandidate {
+                path: first_swapped.clone(),
+                size_bytes: 4096,
+                kind: TmpDirKind::Nix,
+            },
+            TmpCandidate {
+                path: second_real.clone(),
+                size_bytes: 4096,
+                kind: TmpDirKind::Nix,
+            },
+        ],
         CleanupMode::Apply,
+        fx.now_ns.as_i128() + NANOS_PER_SECOND,
         fx.now_ns.as_i128() + NANOS_PER_SECOND,
         None,
         &mut stats,
@@ -968,8 +982,13 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
             inspect_tmp_tree(&stale, fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND),
             TreeFreshness::Unreadable(_)
         ));
-        let tmp_scan =
-            scan_stale_nix_tmp_dirs(&tmp_dir, AgeDurationNs::DEFAULT_TMP, fx.now_ns, None);
+        let tmp_scan = scan_stale_nix_tmp_dirs(
+            &tmp_dir,
+            AgeDurationNs::DEFAULT_TMP,
+            AgeDurationNs::DEFAULT_MUTANTS_TMP,
+            fx.now_ns,
+            None,
+        );
         assert!(tmp_scan.stale_dirs.is_empty());
         assert_eq!(tmp_scan.dirs_skipped_recent_count, 0);
         assert_eq!(tmp_scan.dirs_skipped_unreadable_count, 1);
@@ -1039,7 +1058,13 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
     let old_mtime_ns = fx.now_ns.as_i128() - 48 * 3600 * NANOS_PER_SECOND;
     set_mtime_ns(stale_tmp.as_path(), old_mtime_ns);
 
-    let tmp_scan = scan_stale_nix_tmp_dirs(&tmp_dir, AgeDurationNs::DEFAULT_TMP, fx.now_ns, None);
+    let tmp_scan = scan_stale_nix_tmp_dirs(
+        &tmp_dir,
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        fx.now_ns,
+        None,
+    );
     assert_eq!(tmp_scan.stale_dirs.len(), 1);
 
     let fresh_tmp_file = stale_tmp.as_path().join("active.log");
@@ -1052,6 +1077,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         &tmp_dir,
         &tmp_scan.stale_dirs,
         CleanupMode::Apply,
+        tmp_cutoff_ns,
         tmp_cutoff_ns,
         None,
         &mut tmp_stats,
@@ -1105,19 +1131,23 @@ fn ipc_json_pair_validation_rejects_empty_errors_mode_mismatch_and_tracks_drops(
         "[]",
         "{\"unexpected\": 1}",
         // Empty error string previously panicked root in `append_error`:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[\"\"]}",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[\"\"]}",
         // `targets_removed_count == 0` with `targets_freed_bytes > 0`:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":1024,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[]}",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":1024,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]}",
+        // `frontend_caches_removed_count == 0` with `frontend_caches_freed_bytes > 0`:
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":1024,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]}",
         // `errors_dropped_count > 0` when `errors` is not full:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":1,\"errors\":[]}",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":1,\"errors\":[]}",
         // Invalid mode string:
-        "{\"mode\":\"other\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[]}",
+        "{\"mode\":\"other\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]}",
         // Negative integer:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":-1,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[]}",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":-1,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]}",
+        // Non-bool `has_phase_error`:
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":1,\"errors_dropped_count\":0,\"errors\":[]}",
         // Non-string error item:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[123]}",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[123]}",
         // Trailing data:
-        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"errors_dropped_count\":0,\"errors\":[]} trailing",
+        "{\"mode\":\"apply\",\"result_links_removed_count\":0,\"targets_removed_count\":0,\"targets_freed_bytes\":0,\"frontend_caches_removed_count\":0,\"frontend_caches_freed_bytes\":0,\"targets_skipped_active_count\":0,\"targets_skipped_recent_count\":0,\"targets_skipped_unreadable_count\":0,\"user_profiles_pruned_count\":0,\"has_phase_error\":false,\"errors_dropped_count\":0,\"errors\":[]} trailing",
     ];
     for raw in invalid_payloads {
         assert!(
@@ -1786,8 +1816,20 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     let other_uid = sys::effective_uid().wrapping_add(1);
     remove_stale_tmp_dirs(
         &tmp_dir,
-        &[(gone_dir, 4096), (wrong_owner_dir.clone(), 4096)],
+        &[
+            TmpCandidate {
+                path: gone_dir,
+                size_bytes: 4096,
+                kind: TmpDirKind::Nix,
+            },
+            TmpCandidate {
+                path: wrong_owner_dir.clone(),
+                size_bytes: 4096,
+                kind: TmpDirKind::Nix,
+            },
+        ],
         CleanupMode::Apply,
+        cutoff_ns,
         cutoff_ns,
         Some(other_uid),
         &mut tmp_stats,
@@ -1912,4 +1954,581 @@ fn oversized_lossy_utf8_subprocess_line_never_panics_and_worker_rejects_root_dro
         Instant::now() + Duration::from_secs(60),
     );
     assert_eq!(exit_code, 2);
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        status.status.success(),
+        "git {:?} in {} failed:\nstdout: {}\nstderr: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr),
+    );
+}
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn populate_cargo_target(parent: &Path, mtime_ns: i128) -> std::path::PathBuf {
+    let target = parent.join("target");
+    let debug = target.join("debug");
+    fs::create_dir_all(&debug).expect("mkdir target/debug");
+    let cargo_toml = parent.join("Cargo.toml");
+    if !cargo_toml.exists() {
+        fs::write(&cargo_toml, "[package]\nname = \"demo\"\n").expect("write Cargo.toml");
+    }
+    let tag = target.join("CACHEDIR.TAG");
+    fs::write(&tag, CACHEDIR_TAG_SIGNATURE_BYTES).expect("write CACHEDIR.TAG");
+    let artifact = debug.join("demo-bin");
+    fs::write(&artifact, vec![b'x'; 4096]).expect("write artifact");
+    set_mtime_ns(&artifact, mtime_ns);
+    set_mtime_ns(&debug, mtime_ns);
+    set_mtime_ns(&tag, mtime_ns);
+    set_mtime_ns(&target, mtime_ns);
+    target
+}
+
+fn populate_frontend_caches(worktree: &Path, mtime_ns: i128) -> [std::path::PathBuf; 3] {
+    let root_pkg = worktree.join("package.json");
+    if !root_pkg.exists() {
+        fs::write(&root_pkg, "{}\n").expect("write root package.json");
+    }
+    let root_svelte = worktree.join(".svelte-kit");
+    fs::create_dir_all(&root_svelte).expect("mkdir .svelte-kit");
+    let root_svelte_file = root_svelte.join("ambient.d.ts");
+    fs::write(&root_svelte_file, "export {};\n").expect("write .svelte-kit file");
+    set_mtime_ns(&root_svelte_file, mtime_ns);
+    set_mtime_ns(&root_svelte, mtime_ns);
+
+    let frontend = worktree.join("frontend");
+    fs::create_dir_all(&frontend).expect("mkdir frontend");
+    let fe_pkg = frontend.join("package.json");
+    if !fe_pkg.exists() {
+        fs::write(&fe_pkg, "{}\n").expect("write frontend package.json");
+    }
+    let fe_svelte = frontend.join(".svelte-kit");
+    fs::create_dir_all(&fe_svelte).expect("mkdir frontend/.svelte-kit");
+    let fe_svelte_file = fe_svelte.join("output.js");
+    fs::write(&fe_svelte_file, "export {};\n").expect("write frontend/.svelte-kit file");
+    set_mtime_ns(&fe_svelte_file, mtime_ns);
+    set_mtime_ns(&fe_svelte, mtime_ns);
+
+    let fe_vite = frontend.join("node_modules").join(".vite");
+    fs::create_dir_all(&fe_vite).expect("mkdir frontend/node_modules/.vite");
+    let fe_vite_file = fe_vite.join("deps.js");
+    fs::write(&fe_vite_file, "export {};\n").expect("write .vite file");
+    set_mtime_ns(&fe_vite_file, mtime_ns);
+    set_mtime_ns(&fe_vite, mtime_ns);
+
+    [root_svelte, fe_svelte, fe_vite]
+}
+
+#[test]
+fn merged_worktree_cleaned_immediately_while_dirty_busy_and_default_preserved() {
+    let fx = TestFixture::new("merged-worktrees");
+    let projects = fx.projects_dir();
+    let one_hour_ago_ns = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+
+    // Create a bare remote (`origin`) outside Projects so we can test `[gone]` upstream branches.
+    let remote_dir = fx.root.as_path().join("origin.git");
+    fs::create_dir_all(&remote_dir).expect("mkdir origin.git");
+    run_git(&remote_dir, &["init", "--bare"]);
+
+    // Mirror the real `~/Projects/misc/<repo>/<worktree>` bare-repo layout.
+    let repo_container = projects.as_path().join("misc").join("app");
+    let bare_dir = repo_container.join(".bare");
+    fs::create_dir_all(&bare_dir).expect("mkdir .bare");
+    run_git(&bare_dir, &["init", "--bare"]);
+    fs::write(repo_container.join(".git"), "gitdir: ./.bare\n").expect("write .git file");
+    run_git(
+        &repo_container,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote_dir.to_str().expect("utf8"),
+        ],
+    );
+
+    // Seed `main` worktree with `.gitignore`, Cargo manifests, and package.json.
+    let main_wt = repo_container.join("main");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "--orphan",
+            "-b",
+            "main",
+            main_wt.to_str().expect("utf8"),
+        ],
+    );
+    fs::write(
+        main_wt.join(".gitignore"),
+        "target/\nbackend/target/\nfuzz/target/\n.svelte-kit/\nfrontend/.svelte-kit/\nnode_modules/\nfrontend/node_modules/\n",
+    )
+    .expect("write .gitignore");
+    fs::write(main_wt.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("write Cargo.toml");
+    fs::create_dir_all(main_wt.join("backend")).expect("mkdir backend");
+    fs::write(
+        main_wt.join("backend/Cargo.toml"),
+        "[package]\nname = \"backend\"\n",
+    )
+    .expect("write backend/Cargo.toml");
+    fs::create_dir_all(main_wt.join("fuzz")).expect("mkdir fuzz");
+    fs::write(
+        main_wt.join("fuzz/Cargo.toml"),
+        "[package]\nname = \"fuzz\"\n",
+    )
+    .expect("write fuzz/Cargo.toml");
+    fs::write(main_wt.join("package.json"), "{}\n").expect("write package.json");
+    fs::create_dir_all(main_wt.join("frontend")).expect("mkdir frontend");
+    fs::write(main_wt.join("frontend/package.json"), "{}\n").expect("write frontend/package.json");
+    run_git(&main_wt, &["add", "."]);
+    run_git(&main_wt, &["commit", "-m", "initial"]);
+    run_git(&main_wt, &["push", "-u", "origin", "main"]);
+    run_git(
+        &repo_container,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    // 1. Merged, clean, idle worktree created 1h ago => all targets + frontend caches removed.
+    let wt_merged_clean = repo_container.join("wt-merged-clean");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-merged-clean",
+            wt_merged_clean.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    fs::write(wt_merged_clean.join("merged.txt"), "done\n").expect("write merged.txt");
+    run_git(&wt_merged_clean, &["add", "merged.txt"]);
+    run_git(&wt_merged_clean, &["commit", "-m", "merged work"]);
+    run_git(&main_wt, &["merge", "--ff-only", "feat-merged-clean"]);
+    run_git(&main_wt, &["push", "origin", "main"]);
+
+    let mc_target = populate_cargo_target(&wt_merged_clean, one_hour_ago_ns);
+    let mc_backend_target =
+        populate_cargo_target(&wt_merged_clean.join("backend"), one_hour_ago_ns);
+    let mc_fuzz_target = populate_cargo_target(&wt_merged_clean.join("fuzz"), one_hour_ago_ns);
+    let [mc_svelte, mc_fe_svelte, mc_fe_vite] =
+        populate_frontend_caches(&wt_merged_clean, one_hour_ago_ns);
+
+    // 2. Merged but dirty worktree (1h ago) => MUST be left alone.
+    let wt_dirty = repo_container.join("wt-merged-dirty");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-merged-dirty",
+            wt_dirty.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    fs::write(wt_dirty.join("untracked.rs"), "fn wip() {}\n").expect("write dirty file");
+    let dirty_target = populate_cargo_target(&wt_dirty, one_hour_ago_ns);
+
+    // 3. Merged and clean, but a live process has cwd inside it (1h ago) => MUST be left alone.
+    let wt_busy = repo_container.join("wt-merged-busy");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-merged-busy",
+            wt_busy.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    let busy_target = populate_cargo_target(&wt_busy, one_hour_ago_ns);
+    let _busy_child = ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .current_dir(&wt_busy)
+            .spawn()
+            .expect("spawn busy child"),
+    );
+
+    // 4. Branch deleted upstream (`[gone]`, not ancestor of main due to squash-merge), clean, idle => removed.
+    let wt_gone = repo_container.join("wt-gone-upstream");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-squashed",
+            wt_gone.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    fs::write(wt_gone.join("squashed.txt"), "squash\n").expect("write squashed.txt");
+    run_git(&wt_gone, &["add", "squashed.txt"]);
+    run_git(&wt_gone, &["commit", "-m", "squash commit"]);
+    run_git(&wt_gone, &["push", "-u", "origin", "feat-squashed"]);
+    run_git(&remote_dir, &["branch", "-D", "feat-squashed"]);
+    run_git(&repo_container, &["fetch", "--prune", "origin"]);
+    let gone_target = populate_cargo_target(&wt_gone, one_hour_ago_ns);
+
+    // 5. Unmerged branch (1h ago) => MUST be left alone.
+    let wt_unmerged = repo_container.join("wt-unmerged");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-unmerged",
+            wt_unmerged.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    fs::write(wt_unmerged.join("wip.txt"), "wip\n").expect("write wip.txt");
+    run_git(&wt_unmerged, &["add", "wip.txt"]);
+    run_git(&wt_unmerged, &["commit", "-m", "unmerged work"]);
+    let unmerged_target = populate_cargo_target(&wt_unmerged, one_hour_ago_ns);
+
+    // 6. Default branch (`main`) worktree (1h ago) => MUST be left alone (uses idle rule).
+    let main_target = populate_cargo_target(&main_wt, one_hour_ago_ns);
+
+    // 7. Nested worktree at depth 4 discovered via `git worktree list` => removed.
+    let wt_deep = repo_container.join("nested").join("wt-deep");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-deep",
+            wt_deep.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    let deep_target = populate_cargo_target(&wt_deep, one_hour_ago_ns);
+
+    let config = UserPhaseConfig {
+        projects_dir: &projects,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+        nix_gc_age_days: NixGcAgeDays::DEFAULT,
+        mode: CleanupMode::Apply,
+        now_ns: fx.now_ns,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
+    assert!(
+        stats.errors.is_empty(),
+        "unexpected errors: {:?}",
+        stats.errors
+    );
+
+    // Cleaned right away (1h old, merged or deleted upstream, clean, no process inside).
+    assert!(
+        !mc_target.exists(),
+        "merged clean target/ should be removed"
+    );
+    assert!(
+        !mc_backend_target.exists(),
+        "backend/target/ should be removed"
+    );
+    assert!(!mc_fuzz_target.exists(), "fuzz/target/ should be removed");
+    assert!(!mc_svelte.exists(), ".svelte-kit/ should be removed");
+    assert!(
+        !mc_fe_svelte.exists(),
+        "frontend/.svelte-kit/ should be removed"
+    );
+    assert!(
+        !mc_fe_vite.exists(),
+        "frontend/node_modules/.vite/ should be removed"
+    );
+    assert!(
+        !gone_target.exists(),
+        "deleted-upstream target/ should be removed"
+    );
+    assert!(
+        !deep_target.exists(),
+        "git-worktree-list depth-4 target/ should be removed"
+    );
+    assert_eq!(stats.targets_removed.count(), 5);
+    assert_eq!(stats.frontend_caches_removed.count(), 3);
+
+    // Left alone (dirty, busy, unmerged, or default branch; all 1h old < 24h idle).
+    assert!(
+        dirty_target.exists(),
+        "dirty merged worktree must be left alone"
+    );
+    assert!(
+        busy_target.exists(),
+        "busy merged worktree must be left alone"
+    );
+    assert!(
+        unmerged_target.exists(),
+        "unmerged worktree must be left alone"
+    );
+    assert!(
+        main_target.exists(),
+        "default branch worktree must be left alone"
+    );
+}
+
+#[test]
+fn node_modules_over_500k_entries_still_cleans_merged_worktree_target() {
+    let fx = TestFixture::new("huge-node-modules");
+    let projects = fx.projects_dir();
+    let one_hour_ago_ns = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+
+    let repo_container = projects.as_path().join("misc").join("huge-repo");
+    let bare_dir = repo_container.join(".bare");
+    fs::create_dir_all(&bare_dir).expect("mkdir .bare");
+    run_git(&bare_dir, &["init", "--bare"]);
+    fs::write(repo_container.join(".git"), "gitdir: ./.bare\n").expect("write .git");
+
+    let main_wt = repo_container.join("main");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "--orphan",
+            "-b",
+            "main",
+            main_wt.to_str().expect("utf8"),
+        ],
+    );
+    fs::write(main_wt.join(".gitignore"), "target/\nnode_modules/\n").expect("write .gitignore");
+    fs::write(main_wt.join("Cargo.toml"), "[package]\nname = \"huge\"\n")
+        .expect("write Cargo.toml");
+    run_git(&main_wt, &["add", "."]);
+    run_git(&main_wt, &["commit", "-m", "init"]);
+
+    let wt_merged = repo_container.join("wt-merged");
+    run_git(
+        &repo_container,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-huge",
+            wt_merged.to_str().expect("utf8"),
+            "main",
+        ],
+    );
+    let target = populate_cargo_target(&wt_merged, one_hour_ago_ns);
+
+    // Populate > 500,000 real directory entries inside `node_modules/` using 500 subdirs
+    // x 1,001 hardlinks each (500,500 file entries + 500 subdirs = 501,000 entries, only 1,000 inodes).
+    let node_modules = wt_merged.join("node_modules");
+    fs::create_dir_all(&node_modules).expect("mkdir node_modules");
+    for dir_idx in 0..500u32 {
+        let pkg_dir = node_modules.join(format!("pkg-{dir_idx:03}"));
+        fs::create_dir(&pkg_dir).expect("mkdir pkg");
+        let seed = pkg_dir.join("f0");
+        fs::write(&seed, b"").expect("write seed");
+        for file_idx in 1..1001u32 {
+            fs::hard_link(&seed, pkg_dir.join(format!("f{file_idx}"))).expect("hardlink");
+        }
+    }
+
+    let config = UserPhaseConfig {
+        projects_dir: &projects,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        target_age: AgeDurationNs::DEFAULT_TARGET,
+        nix_gc_age_days: NixGcAgeDays::DEFAULT,
+        mode: CleanupMode::Apply,
+        now_ns: fx.now_ns,
+        deadline: Instant::now() + Duration::from_secs(60),
+    };
+    let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
+
+    assert!(
+        stats.errors.is_empty(),
+        "expected no scan errors: {:?}",
+        stats.errors
+    );
+    assert!(
+        !target.exists(),
+        "merged worktree target/ must be removed despite >500k node_modules entries"
+    );
+    assert!(
+        node_modules.is_dir(),
+        "node_modules itself must remain untouched"
+    );
+    assert_eq!(stats.targets_removed.count(), 1);
+}
+
+#[test]
+fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
+    let fx = TestFixture::new("tmp-mutants");
+    let tmp_dir = fx
+        .root
+        .join_relative(Path::new("fake-tmp"))
+        .expect("fake-tmp");
+    fs::create_dir_all(tmp_dir.as_path()).expect("mkdir fake-tmp");
+
+    let four_hours_ago_ns = fx.now_ns.as_i128() - 4 * 3600 * NANOS_PER_SECOND;
+    let one_hour_ago_ns = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+
+    // 1. Old `/tmp/cargo-mutants-*` (4h old, not open) => remove.
+    let old_mutants = tmp_dir.as_path().join("cargo-mutants-abc123");
+    fs::create_dir_all(&old_mutants).expect("mkdir old_mutants");
+    let old_mutants_file = old_mutants.join("out.log");
+    fs::write(&old_mutants_file, "mutant output").expect("write out.log");
+    set_mtime_ns(&old_mutants_file, four_hours_ago_ns);
+    set_mtime_ns(&old_mutants, four_hours_ago_ns);
+
+    // 2. Old `/tmp/*-mutants-target` (4h old, not open) => remove.
+    let old_mutants_target = tmp_dir.as_path().join("elo-mutants-target");
+    fs::create_dir_all(&old_mutants_target).expect("mkdir old_mutants_target");
+    let old_target_file = old_mutants_target.join("artifact.rlib");
+    fs::write(&old_target_file, vec![b'm'; 4096]).expect("write artifact");
+    set_mtime_ns(&old_target_file, four_hours_ago_ns);
+    set_mtime_ns(&old_mutants_target, four_hours_ago_ns);
+
+    // 3. Recent `/tmp/cargo-mutants-*` (1h old < 3h) => keep.
+    let fresh_mutants = tmp_dir.as_path().join("cargo-mutants-fresh");
+    fs::create_dir_all(&fresh_mutants).expect("mkdir fresh_mutants");
+    set_mtime_ns(&fresh_mutants, one_hour_ago_ns);
+
+    // 4. Old `/tmp/*-mutants-target` (4h old) with an open file held by another process => keep.
+    let open_mutants = tmp_dir.as_path().join("lune-mutants-target");
+    fs::create_dir_all(&open_mutants).expect("mkdir open_mutants");
+    let held_file = open_mutants.join("lock.fd");
+    fs::write(&held_file, "open").expect("write lock.fd");
+    set_mtime_ns(&held_file, four_hours_ago_ns);
+    set_mtime_ns(&open_mutants, four_hours_ago_ns);
+
+    // Spawn a child process that keeps `held_file` open on fd 3 (and does NOT change cwd).
+    let open_script = format!("exec 3<'{}'; sleep 30", held_file.display());
+    let _holder = ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &open_script])
+            .spawn()
+            .expect("spawn fd holder"),
+    );
+    // Wait briefly until the shell has opened fd 3.
+    let mut observed_busy = false;
+    let open_mutants_path = NonRootAbsPath::from_absolute(&open_mutants).expect("valid path");
+    for _ in 0..50 {
+        if sys::is_dir_busy(&open_mutants_path).unwrap_or(false) {
+            observed_busy = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        observed_busy,
+        "child process should hold open fd inside open_mutants"
+    );
+
+    // 5. Unrelated old directory => keep.
+    let unrelated = tmp_dir.as_path().join("other-cache");
+    fs::create_dir_all(&unrelated).expect("mkdir unrelated");
+    set_mtime_ns(&unrelated, four_hours_ago_ns);
+
+    let stats = clean_nix_tmp_dirs(
+        &tmp_dir,
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        CleanupMode::Apply,
+        fx.now_ns,
+        None,
+    );
+
+    assert!(
+        stats.errors.is_empty(),
+        "unexpected errors: {:?}",
+        stats.errors
+    );
+    assert_eq!(stats.dirs_removed.count(), 2);
+    assert_eq!(stats.dirs_skipped_recent_count, 1);
+    assert_eq!(stats.dirs_skipped_active_count, 1);
+    assert!(!old_mutants.exists());
+    assert!(!old_mutants_target.exists());
+    assert!(fresh_mutants.exists());
+    assert!(open_mutants.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn high_usage_idle_drop_and_partial_failure_exit_code() {
+    let pct_85 = DiskPercent::try_new(85).expect("85%");
+    let pct_90 = DiskPercent::try_new(90).expect("90%");
+    let pct_91 = DiskPercent::try_new(91).expect("91%");
+    let pct_100 = DiskPercent::try_new(100).expect("100%");
+    let explicit_48h = AgeDurationNs::from_hours_f64("--target-age-hours", 48.0).expect("48h");
+
+    assert_eq!(
+        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_85),
+        AgeDurationNs::DEFAULT_TARGET
+    );
+    assert_eq!(
+        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_90),
+        AgeDurationNs::DEFAULT_TARGET
+    );
+    assert_eq!(
+        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_91),
+        AgeDurationNs::HIGH_USAGE_TARGET
+    );
+    assert_eq!(
+        effective_target_age(AgeDurationNs::DEFAULT_TARGET, false, pct_100),
+        AgeDurationNs::HIGH_USAGE_TARGET
+    );
+    assert_eq!(
+        effective_target_age(explicit_48h, true, pct_100),
+        explicit_48h
+    );
+
+    // Partial candidate failure when space was freed exits 0; phase errors or zero freed exit 1.
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::Apply, 4096, true, false),
+        0
+    );
+    assert_eq!(decide_run_exit_code(CleanupMode::Apply, 0, true, false), 1);
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::Apply, 4096, true, true),
+        1
+    );
+    assert_eq!(decide_run_exit_code(CleanupMode::Apply, 0, false, false), 0);
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::DryRun, 4096, true, false),
+        1
+    );
+    assert_eq!(
+        decide_run_exit_code(CleanupMode::DryRun, 0, false, false),
+        0
+    );
 }

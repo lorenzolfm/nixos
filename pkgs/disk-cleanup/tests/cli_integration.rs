@@ -273,3 +273,90 @@ fn cli_dry_run_and_user_phase_json_end_to_end() {
         "unexpected IPC stdout: {stdout}"
     );
 }
+
+#[test]
+fn cli_exits_zero_when_space_freed_and_only_some_candidates_fail() {
+    // Root bypasses directory write permission bits, so skip the chmod-based
+    // partial-failure setup when running as UID 0.
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_disk-cleanup");
+    let fx = TempDir::new("e2e-partial-fail");
+    let projects = fx.path.join("Projects");
+    let fake_tmp = fx.path.join("fake-tmp");
+    let fake_bin = fx.path.join("bin");
+    let lock_file = fx.path.join("disk-cleanup.lock");
+    fs::create_dir_all(&projects).expect("mkdir projects");
+    fs::create_dir_all(&fake_tmp).expect("mkdir fake_tmp");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake_bin");
+
+    let now = now_epoch_secs();
+    let old_mtime = now - 96 * 3600;
+
+    // Candidate 1: cleanable old Cargo target/ => frees space.
+    let ok_app = projects.join("ok-app");
+    let ok_target = ok_app.join("target");
+    fs::create_dir_all(ok_target.join("debug")).expect("mkdir ok target");
+    fs::write(ok_app.join("Cargo.toml"), "[package]\nname = \"ok\"\n").expect("write Cargo.toml");
+    fs::write(ok_target.join("CACHEDIR.TAG"), CACHEDIR_TAG).expect("write tag");
+    let ok_art = ok_target.join("debug").join("ok");
+    fs::write(&ok_art, vec![b'a'; 8192]).expect("write artifact");
+    set_mtime_secs(&ok_art, old_mtime);
+    set_mtime_secs(&ok_target.join("debug"), old_mtime);
+    set_mtime_secs(&ok_target.join("CACHEDIR.TAG"), old_mtime);
+    set_mtime_secs(&ok_target, old_mtime);
+
+    // Candidate 2: old Cargo target/ inside a read-only parent directory => rename fails.
+    let ro_app = projects.join("ro-app");
+    let ro_target = ro_app.join("target");
+    fs::create_dir_all(ro_target.join("debug")).expect("mkdir ro target");
+    fs::write(ro_app.join("Cargo.toml"), "[package]\nname = \"ro\"\n").expect("write Cargo.toml");
+    fs::write(ro_target.join("CACHEDIR.TAG"), CACHEDIR_TAG).expect("write tag");
+    let ro_art = ro_target.join("debug").join("ro");
+    fs::write(&ro_art, vec![b'b'; 4096]).expect("write artifact");
+    set_mtime_secs(&ro_art, old_mtime);
+    set_mtime_secs(&ro_target.join("debug"), old_mtime);
+    set_mtime_secs(&ro_target.join("CACHEDIR.TAG"), old_mtime);
+    set_mtime_secs(&ro_target, old_mtime);
+    fs::set_permissions(&ro_app, fs::Permissions::from_mode(0o555)).expect("chmod 0555 ro_app");
+
+    write_executable(&fake_bin.join("nix-env"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &fake_bin.join("nix-collect-garbage"),
+        "#!/bin/sh\necho '0 store paths deleted, 0.00 MiB freed'\n",
+    );
+
+    let output = Command::new(bin)
+        .args([
+            "--force",
+            "--no-notify",
+            "--projects-dir",
+            projects.to_str().expect("utf-8"),
+            "--tmp-dir",
+            fake_tmp.to_str().expect("utf-8"),
+            "--lock-file",
+            lock_file.to_str().expect("utf-8"),
+        ])
+        .env("PATH", &fake_bin)
+        .env("JOURNAL_STREAM", "1")
+        .output()
+        .expect("run disk-cleanup");
+
+    // Restore permissions before assertions so TempDir drop cleans up cleanly.
+    let _ = fs::set_permissions(&ro_app, fs::Permissions::from_mode(0o755));
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit 0 when space was freed and only one candidate failed; stderr:\n{stderr}"
+    );
+    assert!(!ok_target.exists(), "cleanable target/ should be removed");
+    assert!(ro_target.exists(), "unremovable target/ should remain");
+    assert!(
+        stderr.contains("error: rename"),
+        "candidate failure must still be logged; stderr:\n{stderr}"
+    );
+}
