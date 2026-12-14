@@ -238,17 +238,23 @@
   };
 
   environment = {
-    # Qt defaults to the xcb platform plugin and aborts under Hyprland, where
-    # there is no X display. Prefer wayland, keeping xcb as fallback for Qt
-    # apps built without the wayland plugin.
-    sessionVariables.QT_QPA_PLATFORM = "wayland;xcb";
+    sessionVariables = {
+      # Qt defaults to the xcb platform plugin and aborts under Hyprland, where
+      # there is no X display. Prefer wayland, keeping xcb as fallback for Qt
+      # apps built without the wayland plugin.
+      QT_QPA_PLATFORM = "wayland;xcb";
 
-    # GTK 4.22 defaults to the Vulkan renderer, which here enumerates only the AMD
-    # iGPU (card1) and never the NVIDIA card driving both monitors. GTK renders on
-    # a GPU wired to no display and hands Hyprland a buffer it cannot sample, so
-    # every GTK4 app (Files, gnome-text-editor) maps a solid black window. Use the
-    # GL renderer instead.
-    sessionVariables.GSK_RENDERER = "ngl";
+      # GTK 4.22 defaults to the Vulkan renderer, which here enumerates only the AMD
+      # iGPU (card1) and never the NVIDIA card driving both monitors. GTK renders on
+      # a GPU wired to no display and hands Hyprland a buffer it cannot sample, so
+      # every GTK4 app (Files, gnome-text-editor) maps a solid black window. Use the
+      # GL renderer instead.
+      GSK_RENDERER = "ngl";
+
+      # Propagate the sccache size cap to systemd user sessions and GUI-launched
+      # editors/toolchains that do not source /etc/profile.
+      SCCACHE_CACHE_SIZE = "20G";
+    };
 
     systemPackages = with pkgs; [
       (appimage-run.override {

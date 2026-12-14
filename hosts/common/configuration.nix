@@ -112,6 +112,9 @@
     EDITOR = "nvim";
     PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig:${pkgs.postgresql}/lib/pkgconfig";
     LIBRARY_PATH = "${pkgs.postgresql.lib}/lib";
+    # Bound the shared Rust compiler cache (~/.cache/sccache) so parallel
+    # worktree builds do not fill the root SSD.
+    SCCACHE_CACHE_SIZE = "20G";
   };
 
   programs.fish.enable = true;
