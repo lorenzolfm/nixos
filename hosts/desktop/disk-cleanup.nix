@@ -5,6 +5,10 @@
 # notifications drop privileges to `lorenzo`. Quiet when free space is at or
 # above the target (150 GiB / 15% free); logs to journald and notifies via
 # libnotify when space is freed.
+#
+# Below the 60 GiB emergency floor, Rust target/ dirs of running lune flows,
+# open shells and active Cargo builds are deleted too (largest first, until
+# free space is back at 60 GiB): a failed build that reruns beats a full disk.
 {
   config,
   lib,
@@ -37,7 +41,7 @@ in {
 
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${lib.getExe package} --user ${user} --target-free-gib 150";
+        ExecStart = "${lib.getExe package} --user ${user} --target-free-gib 150 --emergency-free-gib 60";
         TimeoutStartSec = "1h";
 
         Nice = 10;

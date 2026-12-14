@@ -8,11 +8,12 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-use crate::constants::CLI_ARGS_MAX;
+use crate::constants::{CLI_ARGS_MAX, TARGET_FREE_GIB_MAX};
 use crate::sys;
 use crate::types::{
-    AbsPath, AgeDurationNs, CleanupMode, CleanupStrategy, NixGcAgeDays, NonRootAbsPath,
-    SafeProjectsDir, TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, CleanupMode, CleanupStrategy, EmergencyFloor, NixGcAgeDays,
+    NonRootAbsPath, SafeProjectsDir, TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs,
+    UserName,
 };
 
 pub const USAGE: &str = "\
@@ -24,6 +25,7 @@ options:
   -h, --help                    Show this help message and exit
   --threshold PERCENT           Disk usage percentage that triggers cleanup (default: 85, i.e. 15% free)
   --target-free-gib GIB         Minimum free-space target in GiB; triggers pressure cleanup whenever free space is below max(100-threshold%, GIB) (default: 0)
+  --emergency-free-gib GIB      Hard floor in GiB: below it, also delete Rust target/ dirs with running lune flows, open shells or active Cargo builds, largest first, until free space is back at the floor (default: 0, disabled)
   --user USER                   Target user whose ~/Projects and Nix profile are cleaned
   --projects-dir PATH           Projects directory to scan (default: <user-home>/Projects)
   --result-age-days DAYS        Minimum age in days for Nix result/result-* symlinks (default: 7)
@@ -42,6 +44,7 @@ options:
 pub struct OrchestratorArgs {
     pub threshold: ThresholdPercent,
     pub target_free_gib: TargetFreeGib,
+    pub emergency_free_gib: TargetFreeGib,
     pub user: UserName,
     pub projects_dir: Option<SafeProjectsDir>,
     pub result_age: AgeDurationNs,
@@ -106,6 +109,7 @@ where
 
     let mut threshold: Option<ThresholdPercent> = None;
     let mut target_free_gib: Option<TargetFreeGib> = None;
+    let mut emergency_free_gib: Option<TargetFreeGib> = None;
     let mut user: Option<UserName> = None;
     let mut projects_dir: Option<SafeProjectsDir> = None;
     let mut watch_path: Option<AbsPath> = None;
@@ -114,6 +118,7 @@ where
     let mut target_age_hours: Option<AgeDurationNs> = None;
     let mut target_age_ns: Option<AgeDurationNs> = None;
     let mut target_free_bytes: Option<u64> = None;
+    let mut emergency_floor_bytes: Option<u64> = None;
     let mut pressure_threshold: Option<ThresholdPercent> = None;
     let mut nix_gc_age_days = NixGcAgeDays::DEFAULT;
     let mut tmp_age: Option<AgeDurationNs> = None;
@@ -206,6 +211,24 @@ where
                 };
                 target_free_gib = Some(parsed);
             }
+            "--emergency-free-gib" => {
+                orchestrator_only_flag.get_or_insert("--emergency-free-gib");
+                let raw = match take_value("--emergency-free-gib", inline_value, args, &mut index) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                let parsed = match parse_i64_arg("--emergency-free-gib", &raw).and_then(|value| {
+                    TargetFreeGib::try_from_i64(value).map_err(|_| {
+                        format!(
+                            "--emergency-free-gib must be an integer in [0, {TARGET_FREE_GIB_MAX}]"
+                        )
+                    })
+                }) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                emergency_free_gib = Some(parsed);
+            }
             "--_target-free-bytes" => {
                 worker_only_flag.get_or_insert("--_target-free-bytes");
                 let raw = match take_value("--_target-free-bytes", inline_value, args, &mut index) {
@@ -217,6 +240,24 @@ where
                     Err(msg) => return ParseOutcome::Error(msg),
                 };
                 target_free_bytes = Some(parsed);
+            }
+            "--_emergency-floor-bytes" => {
+                worker_only_flag.get_or_insert("--_emergency-floor-bytes");
+                let raw =
+                    match take_value("--_emergency-floor-bytes", inline_value, args, &mut index) {
+                        Ok(val) => val,
+                        Err(msg) => return ParseOutcome::Error(msg),
+                    };
+                let parsed = match parse_u64_arg("--_emergency-floor-bytes", &raw) {
+                    Ok(0) => {
+                        return ParseOutcome::Error(
+                            "--_emergency-floor-bytes must be positive".to_string(),
+                        );
+                    }
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                emergency_floor_bytes = Some(parsed);
             }
             "--_pressure-threshold" => {
                 worker_only_flag.get_or_insert("--_pressure-threshold");
@@ -459,12 +500,21 @@ where
                 CleanupStrategy::Pressure {
                     target_free_bytes: free_bytes,
                     threshold: p_threshold,
+                    emergency: emergency_floor_bytes
+                        .map_or(EmergencyFloor::Disarmed, |floor_free_bytes| {
+                            EmergencyFloor::Armed { floor_free_bytes }
+                        }),
                 }
             }
             (Some(_), None) | (None, Some(_)) => {
                 return ParseOutcome::Error(
                     "--_target-free-bytes and --_pressure-threshold must be specified together"
                         .to_string(),
+                );
+            }
+            (None, None) if emergency_floor_bytes.is_some() => {
+                return ParseOutcome::Error(
+                    "--_emergency-floor-bytes requires --_target-free-bytes".to_string(),
                 );
             }
             (None, None) => CleanupStrategy::AgeBased {
@@ -522,6 +572,7 @@ where
     ParseOutcome::Parsed(CliCommand::Orchestrator(OrchestratorArgs {
         threshold: threshold.unwrap_or(ThresholdPercent::DEFAULT),
         target_free_gib: target_free_gib.unwrap_or(TargetFreeGib::ZERO),
+        emergency_free_gib: emergency_free_gib.unwrap_or(TargetFreeGib::ZERO),
         user: resolved_user,
         projects_dir,
         result_age: result_age_days.unwrap_or(AgeDurationNs::DEFAULT_RESULT),

@@ -1178,6 +1178,17 @@ impl OpenedRmtreeDir {
     /// instead of writing into the tree being deleted, and a delete that stops partway leaves
     /// a directory that the next scan reclaims by name, without needing any Cargo marker.
     pub fn rename_to_tombstone(self, _locks: &HeldCargoLocks) -> Result<Self, RmtreeError> {
+        self.rename_to_tombstone_unchecked()
+    }
+
+    /// Emergency-floor variant of `rename_to_tombstone`: renames while a Cargo build may hold
+    /// its locks. The build loses its `target/` and fails or rebuilds from scratch; files it
+    /// still writes land in the tombstone, and a delete they interrupt is retried next run.
+    pub fn rename_to_tombstone_during_build(self) -> Result<Self, RmtreeError> {
+        self.rename_to_tombstone_unchecked()
+    }
+
+    fn rename_to_tombstone_unchecked(self) -> Result<Self, RmtreeError> {
         let tombstone_name = EntryName::try_from_bytes(TARGET_TOMBSTONE_NAME.as_bytes())?;
         let display_tombstone = self.display_root.parent().join_entry(&tombstone_name)?;
         let parent_fd = self.top_parent_fd.as_raw_fd();

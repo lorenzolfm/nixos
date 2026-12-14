@@ -13,8 +13,8 @@ use crate::cleanup::{
     NixGcOutcome, TmpCleanupCutoffs, TmpCleanupStats, TriggerDecision, UserCleanupCutoffs,
     UserPhaseConfig, apply_user_cleanup, build_notification, build_summary_parts,
     clean_nix_tmp_dirs, decide_run_exit_code, decide_trigger, effective_target_age, format_age,
-    format_bytes, parse_nix_gc_freed_line, remove_stale_tmp_dirs, run_user_phase_in_process,
-    try_parse_size_to_bytes,
+    format_bytes, log_user_dry_run, parse_nix_gc_freed_line, remove_stale_tmp_dirs,
+    run_user_phase_in_process, try_parse_size_to_bytes,
 };
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
@@ -31,9 +31,9 @@ use crate::process::{
     StdoutConfig, run_command_streaming,
 };
 use crate::scan::{
-    DiskUsage, ProjectScanConfig, TmpCandidate, TmpDirKind, TreeFreshness, compute_disk_usage,
-    compute_target_free_bytes, default_lock_path, inspect_tmp_tree, is_cargo_target_dir,
-    is_free_space_target_met, latest_artifact_mtime_ns, parse_nix_tmp_pid,
+    CleanupReason, DiskUsage, ProjectScanConfig, TmpCandidate, TmpDirKind, TreeFreshness,
+    compute_disk_usage, compute_target_free_bytes, default_lock_path, inspect_tmp_tree,
+    is_cargo_target_dir, is_free_space_target_met, latest_artifact_mtime_ns, parse_nix_tmp_pid,
     probe_cargo_target_locks, scan_projects, scan_projects_with_flows, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
@@ -41,10 +41,10 @@ use crate::sys::{
     OpenedRmtreeDir, RmtreeError, UnsafeReason, safe_rmtree, safe_rmtree_with_batch_max,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent, EntryName,
-    MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir,
-    TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
-    finite_non_negative_seconds_to_ns,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent,
+    EmergencyFloor, EntryName, MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch,
+    RunErrorSeverity, SafeProjectsDir, TargetAgePolicy, TargetFreeGib, ThresholdPercent,
+    TimestampNs, UserName, finite_non_negative_seconds_to_ns,
 };
 
 const DEFAULT_AGE_STRATEGY: CleanupStrategy = CleanupStrategy::AgeBased {
@@ -3052,6 +3052,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
     let pressure_strategy = CleanupStrategy::Pressure {
         target_free_bytes: 150 * 1024 * 1024 * 1024,
         threshold: ThresholdPercent::DEFAULT,
+        emergency: EmergencyFloor::Disarmed,
     };
     let scan = scan_projects_with_flows(
         &projects,
@@ -3185,6 +3186,7 @@ fn free_space_target_gib_and_simulation_trigger_and_stop_precisely() {
     let pressure_strategy = CleanupStrategy::Pressure {
         target_free_bytes: u64::MAX,
         threshold: ThresholdPercent::DEFAULT,
+        emergency: EmergencyFloor::Disarmed,
     };
     let stats = clean_nix_tmp_dirs(
         &tmp_dir,
@@ -3330,6 +3332,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         CleanupStrategy::Pressure {
             target_free_bytes: target_above_now,
             threshold: ThresholdPercent::try_from_i64(100).expect("100%"),
+            emergency: EmergencyFloor::Disarmed,
         },
         CleanupMode::DryRun,
         fx.now_ns,
@@ -3372,4 +3375,233 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         backend_target.exists(),
         "expired deadline must stop before deleting target/"
     );
+}
+
+#[test]
+fn emergency_floor_arms_only_below_a_nonzero_floor() {
+    let gib = 1024 * 1024 * 1024;
+    let floor_60 = TargetFreeGib::try_from_i64(60).expect("60 GiB");
+    assert_eq!(
+        EmergencyFloor::arm(59 * gib, floor_60),
+        EmergencyFloor::Armed {
+            floor_free_bytes: 60 * gib
+        }
+    );
+    assert_eq!(
+        EmergencyFloor::arm(60 * gib, floor_60),
+        EmergencyFloor::Disarmed
+    );
+    assert_eq!(
+        EmergencyFloor::arm(0, TargetFreeGib::ZERO),
+        EmergencyFloor::Disarmed
+    );
+
+    let armed = EmergencyFloor::Armed {
+        floor_free_bytes: 60 * gib,
+    };
+    assert!(!armed.is_met(60 * gib - 1));
+    assert!(armed.is_met(60 * gib));
+    assert!(EmergencyFloor::Disarmed.is_met(0));
+}
+
+#[test]
+fn emergency_floor_cli_flags_round_trip_and_reject_misuse() {
+    let orch = parse_args_with_user_resolver(
+        &os_args(&["--user=tester", "--emergency-free-gib", "60"]),
+        || Ok(tester_user()),
+    );
+    match orch {
+        ParseOutcome::Parsed(CliCommand::Orchestrator(args)) => {
+            assert_eq!(args.emergency_free_gib.as_bytes(), 60 * 1024 * 1024 * 1024);
+        }
+        other => panic!("expected Parsed(Orchestrator), got {other:?}"),
+    }
+    assert!(matches!(
+        parse_args_with_user_resolver(&os_args(&["--emergency-free-gib", "-1"]), || Ok(
+            tester_user()
+        )),
+        ParseOutcome::Error(msg) if msg.contains("--emergency-free-gib")
+    ));
+
+    let worker_base = [
+        "--_user-phase",
+        "--user=tester",
+        "--projects-dir",
+        "/tmp/test-projects",
+        "--_now-ns",
+        "1764322500123456789",
+    ];
+    let mut pressure_armed = worker_base.to_vec();
+    pressure_armed.extend([
+        "--_target-free-bytes",
+        "1000",
+        "--_pressure-threshold",
+        "85",
+        "--_emergency-floor-bytes",
+        "500",
+    ]);
+    match parse_args_with_user_resolver(&os_args(&pressure_armed), || Ok(tester_user())) {
+        ParseOutcome::Parsed(CliCommand::UserPhaseWorker(args)) => assert_eq!(
+            args.strategy,
+            CleanupStrategy::Pressure {
+                target_free_bytes: 1000,
+                threshold: ThresholdPercent::DEFAULT,
+                emergency: EmergencyFloor::Armed {
+                    floor_free_bytes: 500
+                },
+            }
+        ),
+        other => panic!("expected Parsed(UserPhaseWorker), got {other:?}"),
+    }
+
+    let mut floor_without_pressure = worker_base.to_vec();
+    floor_without_pressure.extend(["--_emergency-floor-bytes", "500"]);
+    assert!(matches!(
+        parse_args_with_user_resolver(&os_args(&floor_without_pressure), || Ok(tester_user())),
+        ParseOutcome::Error(msg) if msg.contains("requires --_target-free-bytes")
+    ));
+
+    let mut orchestrator_flag_in_worker = worker_base.to_vec();
+    orchestrator_flag_in_worker.extend(["--emergency-free-gib", "60"]);
+    assert!(matches!(
+        parse_args_with_user_resolver(&os_args(&orchestrator_flag_in_worker), || Ok(
+            tester_user()
+        )),
+        ParseOutcome::Error(msg) if msg.contains("not valid with --_user-phase")
+    ));
+}
+
+#[test]
+fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
+    let fx = TestFixture::new("emergency-floor");
+    let projects = fx.projects_dir();
+    let idle_target = fx.make_cargo_project("idle-app", 48.0, Some("CACHEDIR.TAG"), true);
+    let busy_target = fx.make_cargo_project("busy-app", 0.0, Some("CACHEDIR.TAG"), true);
+    let busy_project = busy_target.as_path().parent().expect("busy-app dir");
+    let flows = ActiveLuneFlows::Active(
+        parse_lune_flow_list(&format!(
+            "flows: default\n{}  default (unattended)  2/3 implement\n",
+            busy_project.display()
+        ))
+        .expect("parse flow list"),
+    );
+    let pressure = |emergency| CleanupStrategy::Pressure {
+        target_free_bytes: u64::MAX,
+        threshold: ThresholdPercent::DEFAULT,
+        emergency,
+    };
+    let scan_with = |strategy| {
+        scan_projects_with_flows(
+            &projects,
+            &ProjectScanConfig {
+                now_ns: fx.now_ns,
+                result_age: AgeDurationNs::DEFAULT_RESULT,
+                strategy,
+            },
+            &flows,
+        )
+    };
+
+    // Disarmed: the running flow protects busy-app/target as before.
+    let disarmed = scan_with(pressure(EmergencyFloor::Disarmed));
+    let disarmed_paths: Vec<&Path> = disarmed
+        .target_candidates
+        .iter()
+        .map(|c| c.path.as_path())
+        .collect();
+    assert_eq!(disarmed_paths, vec![idle_target.as_path()]);
+    assert_eq!(disarmed.targets_skipped_active_count, 1);
+
+    // Armed: busy-app/target becomes an emergency candidate, ranked after the idle one.
+    let never_met = EmergencyFloor::Armed {
+        floor_free_bytes: u64::MAX,
+    };
+    let armed = scan_with(pressure(never_met));
+    assert_eq!(armed.targets_skipped_active_count, 0);
+    let [first, last] = armed.target_candidates.as_slice() else {
+        panic!(
+            "expected idle + emergency candidates, got {:?}",
+            armed.target_candidates
+        );
+    };
+    assert_eq!(first.path, idle_target);
+    assert_eq!(last.path, busy_target);
+    assert!(matches!(
+        &last.reason,
+        CleanupReason::Emergency { protection, .. } if protection.contains("2/3 implement")
+    ));
+
+    // Floor already met: the emergency candidate is skipped, the idle one still goes.
+    let met = EmergencyFloor::Armed {
+        floor_free_bytes: 1,
+    };
+    let met_dry_run = log_user_dry_run(
+        projects.as_abs(),
+        &scan_with(pressure(met)),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        pressure(met),
+        fx.now_ns,
+    );
+    assert_eq!(met_dry_run.targets_removed.count(), 1);
+    assert_eq!(
+        met_dry_run.targets_skipped_active_count, 1,
+        "dry-run must count a skipped emergency candidate as skipped-active, like apply"
+    );
+    let target_met = CleanupStrategy::Pressure {
+        target_free_bytes: 1,
+        threshold: ThresholdPercent::try_from_i64(100).expect("100%"),
+        emergency: never_met,
+    };
+    let target_met_dry_run = log_user_dry_run(
+        projects.as_abs(),
+        &scan_with(target_met),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        target_met,
+        fx.now_ns,
+    );
+    assert_eq!(target_met_dry_run.targets_removed.count(), 0);
+    assert_eq!(
+        target_met_dry_run.targets_skipped_active_count, 1,
+        "an emergency candidate skipped at the free-space target is still skipped-active"
+    );
+    let met_stats = apply_user_cleanup(
+        &projects,
+        projects.as_abs(),
+        &scan_with(pressure(met)),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        pressure(met),
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
+        Instant::now() + Duration::from_secs(60),
+    );
+    assert!(!idle_target.as_path().exists());
+    assert!(
+        busy_target.as_path().exists(),
+        "emergency candidates must stop once free space is at the floor"
+    );
+    assert_eq!(met_stats.targets_removed.count(), 1);
+    assert_eq!(met_stats.targets_skipped_active_count, 1);
+
+    // Below the floor: deleted even while a Cargo build holds its lock.
+    let CargoTargetLocks::Held(build_lock) = probe_cargo_target_locks(&busy_target) else {
+        panic!("test must be able to take the busy target's Cargo lock");
+    };
+    let armed_stats = apply_user_cleanup(
+        &projects,
+        projects.as_abs(),
+        &scan_with(pressure(never_met)),
+        &[],
+        NixGcAgeDays::DEFAULT,
+        pressure(never_met),
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
+        Instant::now() + Duration::from_secs(60),
+    );
+    drop(build_lock);
+    assert!(
+        !busy_target.as_path().exists(),
+        "below the emergency floor an active build must not protect its target/"
+    );
+    assert_eq!(armed_stats.targets_removed.count(), 1);
 }

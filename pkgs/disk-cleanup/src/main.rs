@@ -40,8 +40,8 @@ use crate::constants::{
 use crate::scan::{default_lock_path, is_free_space_target_met, stat_filesystem, worst_disk_usage};
 use crate::sys::{AdvisoryLock, ExecutionPrivilege};
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, RunErrorSeverity,
-    SafeProjectsDir, TargetAgePolicy, TimestampNs,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, EmergencyFloor,
+    RunErrorSeverity, SafeProjectsDir, TargetAgePolicy, TimestampNs,
 };
 
 fn main() -> ExitCode {
@@ -232,13 +232,24 @@ fn run_cleanup_orchestrator(
         TriggerDecision::RunPressure {
             target_free_bytes,
             trigger_description,
-        } => (
-            CleanupStrategy::Pressure {
-                target_free_bytes,
-                threshold: args.threshold,
-            },
-            trigger_description,
-        ),
+        } => {
+            let emergency = EmergencyFloor::arm(before.available_bytes, args.emergency_free_gib);
+            if let EmergencyFloor::Armed { floor_free_bytes } = emergency {
+                log(&format!(
+                    "emergency: {} free < {} floor; active Rust target/ dirs (running lune flows, open shells, Cargo builds) are eligible as a last resort",
+                    format_bytes(before.available_bytes),
+                    format_bytes(floor_free_bytes),
+                ));
+            }
+            (
+                CleanupStrategy::Pressure {
+                    target_free_bytes,
+                    threshold: args.threshold,
+                    emergency,
+                },
+                trigger_description,
+            )
+        }
         TriggerDecision::RunForced {
             trigger_description,
         } => {
@@ -293,6 +304,7 @@ fn run_cleanup_orchestrator(
         CleanupStrategy::Pressure {
             target_free_bytes,
             threshold,
+            ..
         } => {
             let current = if args.mode.is_dry_run() {
                 before.simulate_freed(user_freed_bytes)
@@ -357,6 +369,7 @@ fn run_cleanup_orchestrator(
             CleanupStrategy::Pressure {
                 target_free_bytes,
                 threshold,
+                ..
             } => {
                 let cumulative_freed =
                     user_freed_bytes.saturating_add(tmp_stats.dirs_removed.freed_bytes());
