@@ -3,16 +3,18 @@
   stdenv,
   rustPlatform,
   makeWrapper,
+  git,
   nix,
   libnotify,
   terminal-notifier,
 }:
 # Threshold-triggered cleanup for safe Nix and Rust artifacts. Packaged with
-# its own runtime PATH (host nix + platform notifier) so systemd timers,
+# its own runtime PATH (git + host nix + platform notifier) so systemd timers,
 # launchd daemons and interactive shells invoke the exact same binary.
 let
   runtimeBinPaths =
     [
+      git
       nix
     ]
     ++ lib.optional stdenv.hostPlatform.isLinux libnotify
@@ -36,6 +38,10 @@ in
 
     nativeBuildInputs = [
       makeWrapper
+    ];
+
+    nativeCheckInputs = [
+      git
     ];
 
     postInstall = ''

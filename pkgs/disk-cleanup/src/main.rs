@@ -3,9 +3,9 @@
 //! When disk usage reaches the configured threshold (default 85%), this binary
 //! reclaims space across four safe targets:
 //!   1. Stale Nix `result` / `result-*` symlinks under `~/Projects` (unpins GC roots)
-//!   2. Old Rust `target/` build directories under `~/Projects` (oldest first,
-//!      skipping locked or recently active builds)
-//!   3. Stale `/tmp/nix-*` shell/build directories older than 24h (Linux only)
+//!   2. Rust `target/` dirs and frontend caches (`.svelte-kit`, `.vite`) under `~/Projects`
+//!      (immediately for merged/gone clean idle worktrees, or after the idle window)
+//!   3. Stale `/tmp/nix-*` (>24h) and `/tmp/*mutants*` (>3h) dirs (Linux only)
 //!   4. Nix profile generation pruning + `nix-collect-garbage`
 //!
 //! When invoked as root (via systemd or launchd), all operations inside the
@@ -15,6 +15,7 @@
 mod cleanup;
 mod cli;
 mod constants;
+mod git;
 mod ipc;
 mod process;
 mod scan;
@@ -29,14 +30,20 @@ use std::time::{Duration, Instant};
 
 use crate::cleanup::{
     TmpCleanupStats, TriggerDecision, UserPhaseConfig, build_notification, build_summary_parts,
-    clean_nix_tmp_dirs, decide_trigger, format_bytes, log, remaining_budget, run_nix_gc,
-    run_user_phase, run_user_phase_in_process, send_notification,
+    clean_nix_tmp_dirs, decide_run_exit_code, decide_trigger, effective_target_age, format_bytes,
+    log, remaining_budget, run_nix_gc, run_user_phase, run_user_phase_in_process,
+    send_notification,
 };
 use crate::cli::{CliCommand, OrchestratorArgs, ParseOutcome, UserPhaseWorkerArgs};
-use crate::constants::{NIX_GC_TIMEOUT_SECONDS, TOTAL_RUN_TIMEOUT_SECONDS};
+use crate::constants::{
+    HIGH_USAGE_THRESHOLD_PERCENT, NIX_GC_TIMEOUT_SECONDS, TOTAL_RUN_TIMEOUT_SECONDS,
+};
 use crate::scan::{default_lock_path, stat_filesystem, worst_disk_usage};
 use crate::sys::{AdvisoryLock, ExecutionPrivilege};
-use crate::types::{AbsPath, BoundedErrors, CleanupMode, SafeProjectsDir, TimestampNs};
+use crate::types::{
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, RunErrorSeverity, SafeProjectsDir,
+    TargetAgePolicy, TimestampNs,
+};
 
 fn main() -> ExitCode {
     let args_os: Vec<OsString> = env::args_os().skip(1).collect();
@@ -231,13 +238,23 @@ fn run_cleanup_orchestrator(
         before.path.display(),
     ));
 
+    let target_age = effective_target_age(args.target_age, before.used_percent);
+    if args.target_age == TargetAgePolicy::AdaptiveDefault
+        && target_age == AgeDurationNs::HIGH_USAGE_TARGET
+    {
+        log(&format!(
+            "disk usage {}% > {HIGH_USAGE_THRESHOLD_PERCENT}%; reducing non-merged target idle threshold to 2h",
+            before.used_percent
+        ));
+    }
+
     // Phase 1 (dropped to target user): unpin stale result* symlinks, delete
-    // idle Rust target/ dirs (giving Nix SQLite room if disk is nearly full),
-    // and prune per-user Nix profile generations.
+    // eligible Rust target/ dirs and frontend caches (giving Nix SQLite room if
+    // disk is nearly full), and prune per-user Nix profile generations.
     let user_phase_config = UserPhaseConfig {
         projects_dir,
         result_age: args.result_age,
-        target_age: args.target_age,
+        target_age,
         nix_gc_age_days: args.nix_gc_age_days,
         mode: args.mode,
         now_ns,
@@ -245,7 +262,7 @@ fn run_cleanup_orchestrator(
     };
     let user_stats = run_user_phase(privilege, &user_phase_config);
 
-    // Phase 2a (Linux only): clean stale /tmp/nix-* shell/build dirs before GC.
+    // Phase 2a (Linux only): clean stale /tmp/nix-* and /tmp/*mutants* dirs before GC.
     let owner_filter_uid = if privilege.is_root() {
         None
     } else {
@@ -255,6 +272,7 @@ fn run_cleanup_orchestrator(
         clean_nix_tmp_dirs(
             &args.tmp_dir,
             args.tmp_age,
+            args.mutants_tmp_age,
             args.mode,
             now_ns,
             owner_filter_uid,
@@ -287,19 +305,30 @@ fn run_cleanup_orchestrator(
         ));
     }
 
+    let error_severity = if user_stats.has_phase_error || !nix_outcome.errors().is_empty() {
+        RunErrorSeverity::PhaseFailure
+    } else if !all_errors.is_empty() {
+        RunErrorSeverity::CandidateOnly
+    } else {
+        RunErrorSeverity::None
+    };
+
     if args.mode.is_dry_run() {
         let estimated_bytes = user_stats
             .targets_removed
             .freed_bytes()
+            .saturating_add(user_stats.frontend_caches_removed.freed_bytes())
             .saturating_add(tmp_stats.dirs_removed.freed_bytes());
         log(&format!(
             "[dry-run] summary: {} stale result link(s), {} Rust target/ dir(s) ({}), \
-             {} /tmp/nix-* dir(s) ({}), {} currently dead Nix store path(s); \
-             skipped {} locked, {} recent, and {} unreadable target/ dir(s); \
+             {} frontend cache dir(s) ({}), {} /tmp dir(s) ({}), {} currently dead Nix store path(s); \
+             skipped {} active/locked, {} recent, and {} unreadable artifact dir(s); \
              estimated non-GC reclaim: {}",
             user_stats.result_links_removed_count,
             user_stats.targets_removed.count(),
             format_bytes(user_stats.targets_removed.freed_bytes()),
+            user_stats.frontend_caches_removed.count(),
+            format_bytes(user_stats.frontend_caches_removed.freed_bytes()),
             tmp_stats.dirs_removed.count(),
             format_bytes(tmp_stats.dirs_removed.freed_bytes()),
             nix_outcome.dead_paths_count(),
@@ -308,7 +337,7 @@ fn run_cleanup_orchestrator(
             user_stats.targets_skipped_unreadable_count,
             format_bytes(estimated_bytes),
         ));
-        return if all_errors.is_empty() { 0 } else { 1 };
+        return decide_run_exit_code(args.mode, 0, error_severity);
     }
 
     let after = match stat_filesystem(&before.path) {
@@ -326,6 +355,7 @@ fn run_cleanup_orchestrator(
     let tracked_freed_bytes = user_stats
         .targets_removed
         .freed_bytes()
+        .saturating_add(user_stats.frontend_caches_removed.freed_bytes())
         .saturating_add(tmp_stats.dirs_removed.freed_bytes())
         .saturating_add(nix_outcome.reclaimed().freed_bytes());
     let summary_parts = build_summary_parts(&user_stats, &nix_outcome, &tmp_stats);
@@ -354,7 +384,11 @@ fn run_cleanup_orchestrator(
         send_notification(privilege, &notification);
     }
 
-    if all_errors.is_empty() { 0 } else { 1 }
+    decide_run_exit_code(
+        args.mode,
+        net_freed_bytes.max(tracked_freed_bytes),
+        error_severity,
+    )
 }
 
 #[cfg(test)]

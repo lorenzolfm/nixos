@@ -12,7 +12,7 @@ use crate::constants::CLI_ARGS_MAX;
 use crate::sys;
 use crate::types::{
     AbsPath, AgeDurationNs, CleanupMode, NixGcAgeDays, NonRootAbsPath, SafeProjectsDir,
-    ThresholdPercent, TimestampNs, UserName,
+    TargetAgePolicy, ThresholdPercent, TimestampNs, UserName,
 };
 
 pub const USAGE: &str = "\
@@ -26,9 +26,10 @@ options:
   --user USER                   Target user whose ~/Projects and Nix profile are cleaned
   --projects-dir PATH           Projects directory to scan (default: <user-home>/Projects)
   --result-age-days DAYS        Minimum age in days for Nix result/result-* symlinks (default: 7)
-  --target-age-hours HOURS      Minimum idle time in hours before cleaning a Rust target/ dir (default: 24)
+  --target-age-hours HOURS      Minimum idle time in hours before cleaning a target/cache dir (default: 24, or 2 above 90% usage)
   --nix-gc-age-days DAYS        Delete Nix profile generations older than N days (default: 14)
   --tmp-age-hours HOURS         Minimum idle time in hours for /tmp/nix-* dirs on Linux (default: 24)
+  --mutants-tmp-age-hours HOURS Minimum idle time in hours for /tmp/*mutants* dirs on Linux (default: 3)
   --lock-file PATH              Override advisory lockfile path (default: host lockfile)
   --dry-run                     Report what would be cleaned without deleting anything
   --force                       Run cleanup regardless of current disk usage percentage
@@ -42,9 +43,10 @@ pub struct OrchestratorArgs {
     pub user: UserName,
     pub projects_dir: Option<SafeProjectsDir>,
     pub result_age: AgeDurationNs,
-    pub target_age: AgeDurationNs,
+    pub target_age: TargetAgePolicy,
     pub nix_gc_age_days: NixGcAgeDays,
     pub tmp_age: AgeDurationNs,
+    pub mutants_tmp_age: AgeDurationNs,
     pub tmp_dir: NonRootAbsPath,
     pub lock_file: Option<NonRootAbsPath>,
     pub mode: CleanupMode,
@@ -108,6 +110,7 @@ where
     let mut target_age_ns: Option<AgeDurationNs> = None;
     let mut nix_gc_age_days = NixGcAgeDays::DEFAULT;
     let mut tmp_age: Option<AgeDurationNs> = None;
+    let mut mutants_tmp_age: Option<AgeDurationNs> = None;
     let mut tmp_dir: Option<NonRootAbsPath> = None;
     let mut lock_file: Option<NonRootAbsPath> = None;
     let mut mode = CleanupMode::Apply;
@@ -297,6 +300,21 @@ where
                 };
                 tmp_age = Some(parsed);
             }
+            "--mutants-tmp-age-hours" => {
+                orchestrator_only_flag.get_or_insert("--mutants-tmp-age-hours");
+                let raw =
+                    match take_value("--mutants-tmp-age-hours", inline_value, args, &mut index) {
+                        Ok(val) => val,
+                        Err(msg) => return ParseOutcome::Error(msg),
+                    };
+                let parsed = match parse_f64_arg("--mutants-tmp-age-hours", &raw)
+                    .and_then(|v| AgeDurationNs::from_hours_f64("--mutants-tmp-age-hours", v))
+                {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                mutants_tmp_age = Some(parsed);
+            }
             "--tmp-dir" => {
                 orchestrator_only_flag.get_or_insert("--tmp-dir");
                 let raw = match take_value("--tmp-dir", inline_value, args, &mut index) {
@@ -416,9 +434,11 @@ where
         user: resolved_user,
         projects_dir,
         result_age: result_age_days.unwrap_or(AgeDurationNs::DEFAULT_RESULT),
-        target_age: target_age_hours.unwrap_or(AgeDurationNs::DEFAULT_TARGET),
+        target_age: target_age_hours
+            .map_or(TargetAgePolicy::AdaptiveDefault, TargetAgePolicy::Explicit),
         nix_gc_age_days,
         tmp_age: tmp_age.unwrap_or(AgeDurationNs::DEFAULT_TMP),
+        mutants_tmp_age: mutants_tmp_age.unwrap_or(AgeDurationNs::DEFAULT_MUTANTS_TMP),
         tmp_dir: resolved_tmp_dir,
         lock_file,
         mode,

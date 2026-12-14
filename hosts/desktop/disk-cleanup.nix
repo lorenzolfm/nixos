@@ -1,7 +1,7 @@
-# Hourly threshold-triggered cleanup for safe Nix and Rust artifacts.
+# Every-15-minute threshold-triggered cleanup for safe Nix and Rust artifacts.
 #
 # Runs as root so it can prune old NixOS system generations and stale
-# /tmp/nix-* build dirs; everything under /home/lorenzo and desktop
+# /tmp/nix-* and /tmp/*mutants* dirs; everything under /home/lorenzo and desktop
 # notifications drop privileges to `lorenzo`. Quiet when disk usage is below
 # 85%; logs to journald and notifies via libnotify when space is freed.
 {
@@ -61,13 +61,13 @@ in {
     };
 
     timers.disk-cleanup = {
-      description = "Check disk usage hourly and clean safe Nix and Rust artifacts";
+      description = "Check disk usage every 15 minutes and clean safe Nix and Rust artifacts";
       wantedBy = ["timers.target"];
       timerConfig = {
-        # Off-peak minute: :00/:30 are crowded.
-        OnCalendar = "*-*-* *:17:00";
+        # Every 15 minutes, off :00/:15/:30/:45 to avoid quarter-hour crowding.
+        OnCalendar = "*-*-* *:02/15:00";
         Persistent = true;
-        RandomizedDelaySec = "3m";
+        RandomizedDelaySec = "1m";
         Unit = "disk-cleanup.service";
       };
     };

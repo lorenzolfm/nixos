@@ -1,21 +1,25 @@
 //! Filesystem usage calculation, lock probing, and bounded tree inspection.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::cleanup::log;
 use crate::constants::{
-    CACHEDIR_TAG_SIGNATURE_BYTES, CANDIDATES_MAX, ERRORS_MAX, INODES_TRACKED_MAX, NANOS_PER_SECOND,
-    NIX_TMP_PREFIXES, PROJECTS_WALK_ENTRIES_MAX, SKIP_WALK_DIRS, TARGET_MTIME_DEPTH_MAX,
-    TARGET_SKIP_MTIME_CHILDREN, TARGET_TOMBSTONE_NAME, TMP_DIR_ENTRIES_MAX, TREE_WALK_ENTRIES_MAX,
-    WALK_DEPTH_MAX, WATCH_PATHS_MAX,
+    CACHEDIR_TAG_SIGNATURE_BYTES, CANDIDATES_MAX, CARGO_TARGET_REL_PATHS,
+    CARGO_TOMBSTONE_REL_PATHS, ERRORS_MAX, FRONTEND_CACHE_REL_PATHS, GIT_REPOS_MAX,
+    INODES_TRACKED_MAX, MUTANTS_TMP_PREFIX, MUTANTS_TMP_SUFFIX, NANOS_PER_SECOND, NIX_TMP_PREFIXES,
+    PROJECTS_DISCOVERY_DEPTH_MAX, PROJECTS_WALK_ENTRIES_MAX, SKIP_WALK_DIRS,
+    TARGET_MTIME_DEPTH_MAX, TARGET_SKIP_MTIME_CHILDREN, TARGET_TOMBSTONE_NAME, TMP_DIR_ENTRIES_MAX,
+    TREE_WALK_ENTRIES_MAX, WALK_DEPTH_MAX, WATCH_PATHS_MAX,
 };
+use crate::git::{self, GitWorktree, RepoBranchState};
+use crate::process;
 use crate::sys::{self, CargoTargetLocks, FilesystemStat};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, DiskPercent, EntryName, NonRootAbsPath, SafeProjectsDir,
@@ -48,10 +52,46 @@ impl ProjectScanConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildArtifactKind {
+    CargoTarget,
+    FrontendCache,
+}
+
+impl BuildArtifactKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CargoTarget => "Rust target/",
+            Self::FrontendCache => "frontend cache",
+        }
+    }
+
+    pub const fn skip_mtime_children(self) -> &'static [&'static str] {
+        match self {
+            Self::CargoTarget => TARGET_SKIP_MTIME_CHILDREN,
+            Self::FrontendCache => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupReason {
+    /// Merged into the repo's default branch (or deleted upstream), clean `git status`,
+    /// and no process currently inside the worktree.
+    MergedWorktree {
+        worktree: NonRootAbsPath,
+        branch: String,
+        head_oid: String,
+    },
+    /// Idle longer than the configured target age cutoff.
+    Idle { mtime_latest_ns: i128 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetCandidate {
     pub path: NonRootAbsPath,
-    pub mtime_latest_ns: i128,
+    pub kind: BuildArtifactKind,
+    pub reason: CleanupReason,
     pub size_bytes: u64,
 }
 
@@ -79,9 +119,22 @@ pub struct TmpTreeSummary {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmpDirKind {
+    Nix,
+    Mutants,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmpCandidate {
+    pub path: NonRootAbsPath,
+    pub size_bytes: u64,
+    pub kind: TmpDirKind,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TmpScanResult {
-    pub stale_dirs: Vec<(NonRootAbsPath, u64)>,
+    pub stale_dirs: Vec<TmpCandidate>,
     pub dirs_skipped_active_count: u64,
     pub dirs_skipped_recent_count: u64,
     pub dirs_skipped_unreadable_count: u64,
@@ -311,6 +364,41 @@ pub fn is_target_tombstone(dir: &NonRootAbsPath) -> bool {
     fs::symlink_metadata(cargo_toml).is_ok_and(|meta| meta.file_type().is_file())
 }
 
+/// Verify `cache_dir` is a safe frontend build cache (`.svelte-kit` beside `package.json`
+/// or `node_modules/.vite` beside `package.json`), never following symlinks.
+pub fn is_frontend_cache_dir(cache_dir: &NonRootAbsPath) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(cache_dir.as_path()) else {
+        return false;
+    };
+    if !dir_meta.file_type().is_dir() {
+        return false;
+    }
+
+    let name = cache_dir.file_name();
+    match name.as_os_str().as_bytes() {
+        b".svelte-kit" => {
+            let pkg_json = cache_dir.parent().as_path().join("package.json");
+            fs::symlink_metadata(pkg_json).is_ok_and(|meta| meta.file_type().is_file())
+        }
+        b".vite" => {
+            let Ok(parent_non_root) = NonRootAbsPath::try_from_abs(cache_dir.parent()) else {
+                return false;
+            };
+            if parent_non_root.file_name().as_os_str().as_bytes() != b"node_modules" {
+                return false;
+            }
+            if !fs::symlink_metadata(parent_non_root.as_path())
+                .is_ok_and(|meta| meta.file_type().is_dir())
+            {
+                return false;
+            }
+            let pkg_json = parent_non_root.parent().as_path().join("package.json");
+            fs::symlink_metadata(pkg_json).is_ok_and(|meta| meta.file_type().is_file())
+        }
+        _ => false,
+    }
+}
+
 /// Acquire every Cargo lock file under `target_dir`, returning the full probe state so
 /// callers can hold the locks across re-verification and the rename to a tombstone,
 /// and log warnings on symlink/unreadable/unexpected errors.
@@ -340,16 +428,17 @@ pub fn probe_cargo_target_locks(target_dir: &NonRootAbsPath) -> CargoTargetLocks
     probe
 }
 
-/// Find the most recent mtime inside a Cargo `target/` directory using `dirfd`-anchored
-/// `O_DIRECTORY | O_NOFOLLOW` traversal (fails closed).
+/// Find the most recent mtime inside a build artifact directory (`CargoTarget` or
+/// `FrontendCache`) using `dirfd`-anchored `O_DIRECTORY | O_NOFOLLOW` traversal.
 ///
-/// Skips recursing into `deps/` and `examples/` while still stat-ing those
-/// directories themselves. Distinguishes recent modifications from unreadable
-/// entries and walk-limit overflows so failures are never miscounted as recent.
-pub fn latest_target_mtime_ns(
-    target_dir: &NonRootAbsPath,
+/// Skips recursing into directory names listed in `skip_children` (e.g. Cargo's
+/// `deps/` and `examples/`, while inspecting all subdirectories for Vite/SvelteKit
+/// caches where `node_modules/.vite/deps/` holds the cache itself).
+pub fn latest_artifact_mtime_ns(
+    artifact_dir: &NonRootAbsPath,
     cutoff_ns: i128,
     depth_max: usize,
+    skip_children: &[&str],
 ) -> TreeFreshness<i128> {
     assert!(depth_max >= 1, "depth_max must be at least 1");
     assert!(
@@ -357,8 +446,8 @@ pub fn latest_target_mtime_ns(
         "depth_max exceeds WALK_DEPTH_MAX"
     );
 
-    let parent_abs = target_dir.parent();
-    let root_name = target_dir.file_name();
+    let parent_abs = artifact_dir.parent();
+    let root_name = artifact_dir.file_name();
     let (root_dir, root_stat) = match sys::open_dir_entry_nofollow(&parent_abs, &root_name) {
         Ok(opened) => opened,
         Err(err) => return TreeFreshness::Unreadable(err),
@@ -383,7 +472,7 @@ pub fn latest_target_mtime_ns(
         }
         assert!(
             stack.len() <= depth_max,
-            "latest_target_mtime_ns stack exceeded depth_max"
+            "latest_artifact_mtime_ns stack exceeded depth_max"
         );
 
         let next_step = {
@@ -423,7 +512,7 @@ pub fn latest_target_mtime_ns(
         if entry_stat.is_dir {
             let is_skipped_child = entry_name
                 .to_str()
-                .is_some_and(|name| TARGET_SKIP_MTIME_CHILDREN.contains(&name));
+                .is_some_and(|name| skip_children.contains(&name));
             if !is_skipped_child && depth + 1 < depth_max {
                 if entry_stat.device_id != root_device_id {
                     return TreeFreshness::Unreadable(io::Error::new(
@@ -601,7 +690,19 @@ pub fn inspect_open_tmp_tree(
     })
 }
 
-/// Walk `projects_dir` once to discover stale Nix `result*` links and Rust `target/` dirs.
+struct PendingArtifact {
+    path: NonRootAbsPath,
+    kind: BuildArtifactKind,
+    worktree: Option<NonRootAbsPath>,
+}
+
+/// Discover stale Nix `result*` symlinks, Cargo `target/` dirs, and frontend caches
+/// under `projects_dir` using fixed-depth enumeration (`<= 3` levels) plus
+/// `git worktree list` per discovered repository.
+///
+/// Never descends into `node_modules`, `target`, tombstones, or hidden directories.
+/// If a scan entry or candidate limit is reached, logs a warning and keeps going
+/// with everything discovered so far instead of failing the run.
 pub fn scan_projects(
     projects_dir: &SafeProjectsDir,
     config: &ProjectScanConfig,
@@ -613,33 +714,45 @@ pub fn scan_projects(
 
     let result_mtime_max_ns = config.result_mtime_max_ns();
     let target_mtime_max_ns = config.target_mtime_max_ns();
+    let git_bin = process::find_executable_in_path("git");
+    let canon_projects_dir = fs::canonicalize(projects_dir.as_path()).ok();
 
     let mut entries_visited_count: usize = 0;
-    let mut candidates_limit_reported = false;
-    let mut stack: Vec<(AbsPath, usize)> = Vec::with_capacity(WALK_DEPTH_MAX);
-    stack.push((projects_dir.as_abs().clone(), 0));
+    let mut entries_limit_warned = false;
+    let mut candidates_limit_warned = false;
+    let mut git_repos_queried_count: usize = 0;
+
+    let mut seen_result_paths: HashSet<NonRootAbsPath> = HashSet::new();
+    let mut seen_roots: HashSet<NonRootAbsPath> = HashSet::new();
+    let mut discovered_roots: Vec<NonRootAbsPath> = Vec::new();
+    let mut visited_for_results: HashSet<AbsPath> = HashSet::new();
+    let mut known_git_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut worktree_map: HashMap<NonRootAbsPath, GitWorktree> = HashMap::new();
+
+    // Level-order discovery up to `PROJECTS_DISCOVERY_DEPTH_MAX` so parent repos
+    // (e.g. `~/Projects/misc/<repo>`) call `git worktree list` once before depth 3
+    // visits each worktree inside them.
+    let mut queue: VecDeque<(AbsPath, usize)> = VecDeque::new();
+    queue.push_back((projects_dir.as_abs().clone(), 0));
 
     let mut dirs_popped_count: usize = 0;
-    while let Some((current, depth)) = stack.pop() {
+    'discover: while let Some((current, depth)) = queue.pop_front() {
         dirs_popped_count = dirs_popped_count.saturating_add(1);
         if dirs_popped_count > PROJECTS_WALK_ENTRIES_MAX {
-            result.errors.push_truncated(format!(
-                "scan {}: exceeded {PROJECTS_WALK_ENTRIES_MAX} entries limit",
-                projects_dir.display()
-            ));
+            if !entries_limit_warned {
+                entries_limit_warned = true;
+                log(&format!(
+                    "warning: scan {}: exceeded {PROJECTS_WALK_ENTRIES_MAX} entries limit; continuing with discovered candidates",
+                    projects_dir.display()
+                ));
+            }
             break;
         }
-        if depth >= WALK_DEPTH_MAX {
-            continue;
-        }
+        visited_for_results.insert(current.clone());
 
         let read_dir = match fs::read_dir(current.as_path()) {
             Ok(iter) => iter,
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                // Unreadable subtrees (e.g. Docker bind-mounted data dirs) are not
-                // cleanup errors; skip them.
-                continue;
-            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => continue,
             Err(err) => {
                 result
                     .errors
@@ -651,12 +764,14 @@ pub fn scan_projects(
         for entry_result in read_dir {
             entries_visited_count = entries_visited_count.saturating_add(1);
             if entries_visited_count > PROJECTS_WALK_ENTRIES_MAX {
-                result.errors.push_truncated(format!(
-                    "scan {}: exceeded {PROJECTS_WALK_ENTRIES_MAX} entries limit",
-                    projects_dir.display()
-                ));
-                stack.clear();
-                break;
+                if !entries_limit_warned {
+                    entries_limit_warned = true;
+                    log(&format!(
+                        "warning: scan {}: exceeded {PROJECTS_WALK_ENTRIES_MAX} entries limit; continuing with discovered candidates",
+                        projects_dir.display()
+                    ));
+                }
+                break 'discover;
             }
 
             let Ok(entry) = entry_result else {
@@ -676,26 +791,16 @@ pub fn scan_projects(
             let file_type = entry_meta.file_type();
 
             if file_type.is_symlink() {
-                if (file_name_lossy == "result" || file_name_lossy.starts_with("result-"))
-                    && let Ok(link_target) = fs::read_link(entry_path.as_path())
-                {
-                    let mtime_ns = metadata_mtime_ns(&entry_meta);
-                    let target_bytes = link_target.as_os_str().as_bytes();
-                    let is_stale_nix_link = target_bytes.len() > b"/nix/store/".len()
-                        && target_bytes.starts_with(b"/nix/store/")
-                        && mtime_ns <= result_mtime_max_ns;
-                    if is_stale_nix_link {
-                        if result.stale_results.len() < CANDIDATES_MAX {
-                            result.stale_results.push((entry_path, mtime_ns));
-                        } else if !candidates_limit_reported {
-                            candidates_limit_reported = true;
-                            result.errors.push_truncated(format!(
-                                "scan {}: exceeded {CANDIDATES_MAX} candidate limit",
-                                projects_dir.display()
-                            ));
-                        }
-                    }
-                }
+                maybe_collect_stale_result_symlink(
+                    projects_dir,
+                    &entry_path,
+                    &file_name_lossy,
+                    &entry_meta,
+                    result_mtime_max_ns,
+                    &mut seen_result_paths,
+                    &mut result.stale_results,
+                    &mut candidates_limit_warned,
+                );
                 continue;
             }
 
@@ -703,90 +808,287 @@ pub fn scan_projects(
                 continue;
             }
 
-            if file_name_lossy == TARGET_TOMBSTONE_NAME {
-                if is_target_tombstone(&entry_path) {
-                    if result.target_tombstones.len() < CANDIDATES_MAX {
-                        let size_bytes = dir_disk_usage(&entry_path);
-                        result.target_tombstones.push(TargetTombstoneCandidate {
-                            path: entry_path,
-                            size_bytes,
-                        });
-                    } else if !candidates_limit_reported {
-                        candidates_limit_reported = true;
-                        result.errors.push_truncated(format!(
-                            "scan {}: exceeded {CANDIDATES_MAX} candidate limit",
-                            projects_dir.display()
-                        ));
-                    }
-                }
-                // Never descend into a tombstone: it holds a former `target/`.
-                continue;
-            }
-
             if file_name_lossy.starts_with('.')
                 || SKIP_WALK_DIRS.contains(&file_name_lossy.as_ref())
+                || file_name_lossy == "target"
+                || file_name_lossy == TARGET_TOMBSTONE_NAME
             {
                 continue;
             }
 
-            if file_name_lossy == "target" {
-                if is_cargo_target_dir(&entry_path) {
-                    match probe_cargo_target_locks(&entry_path) {
-                        CargoTargetLocks::Held(_) => {
-                            match latest_target_mtime_ns(
-                                &entry_path,
-                                target_mtime_max_ns,
-                                TARGET_MTIME_DEPTH_MAX,
-                            ) {
-                                TreeFreshness::Stale(mtime_latest_ns) => {
-                                    if result.target_candidates.len() < CANDIDATES_MAX {
-                                        let size_bytes = dir_disk_usage(&entry_path);
-                                        result.target_candidates.push(TargetCandidate {
-                                            path: entry_path,
-                                            mtime_latest_ns,
-                                            size_bytes,
-                                        });
-                                    } else if !candidates_limit_reported {
-                                        candidates_limit_reported = true;
-                                        result.errors.push_truncated(format!(
-                                            "scan {}: exceeded {CANDIDATES_MAX} candidate limit",
-                                            projects_dir.display()
-                                        ));
-                                    }
-                                }
-                                TreeFreshness::Recent => {
-                                    result.targets_skipped_recent_count += 1;
-                                }
-                                TreeFreshness::Unreadable(err) => {
-                                    result.targets_skipped_unreadable_count += 1;
-                                    log(&format!(
-                                        "warning: skipped Rust target/ (unreadable): {} ({err})",
-                                        entry_path.display()
-                                    ));
-                                }
-                                TreeFreshness::LimitExceeded => {
-                                    result.targets_skipped_unreadable_count += 1;
-                                    log(&format!(
-                                        "warning: skipped Rust target/ (walk limit exceeded): {}",
-                                        entry_path.display()
-                                    ));
-                                }
-                            }
-                        }
-                        CargoTargetLocks::Locked
-                        | CargoTargetLocks::SymlinkOrUnreadable(_)
-                        | CargoTargetLocks::UnexpectedError(_)
-                        | CargoTargetLocks::LimitExceeded => {
-                            result.targets_skipped_active_count += 1;
-                        }
-                    }
+            if seen_roots.len() < CANDIDATES_MAX {
+                if seen_roots.insert(entry_path.clone()) {
+                    discovered_roots.push(entry_path.clone());
                 }
-                // Never descend into any `target` directory.
-                continue;
+            } else {
+                warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
             }
 
-            if depth + 1 < WALK_DEPTH_MAX {
-                stack.push((entry_path.as_abs().clone(), depth + 1));
+            if let Some(git_path) = git_bin.as_deref()
+                && git_repos_queried_count < GIT_REPOS_MAX
+                && git::is_git_repo_dir(&entry_path)
+            {
+                let canon_entry = fs::canonicalize(entry_path.as_path())
+                    .unwrap_or_else(|_| entry_path.as_path().to_path_buf());
+                if known_git_dirs.insert(canon_entry) {
+                    git_repos_queried_count = git_repos_queried_count.saturating_add(1);
+                    let repo_worktrees = git::list_repo_worktrees(
+                        git_path,
+                        &entry_path,
+                        projects_dir,
+                        canon_projects_dir.as_deref(),
+                    );
+                    for wt in repo_worktrees {
+                        if worktree_map.len() >= CANDIDATES_MAX {
+                            warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                            break;
+                        }
+                        let canon_wt = fs::canonicalize(wt.path.as_path())
+                            .unwrap_or_else(|_| wt.path.as_path().to_path_buf());
+                        known_git_dirs.insert(canon_wt);
+                        if seen_roots.len() < CANDIDATES_MAX && seen_roots.insert(wt.path.clone()) {
+                            discovered_roots.push(wt.path.clone());
+                        }
+                        worktree_map.entry(wt.path.clone()).or_insert(wt);
+                    }
+                }
+            }
+
+            let next_depth = depth.saturating_add(1);
+            if next_depth < PROJECTS_DISCOVERY_DEPTH_MAX {
+                queue.push_back((entry_path.as_abs().clone(), next_depth));
+            }
+        }
+    }
+
+    // Order Git worktree roots deepest-first (tie-breaking lexicographically for
+    // determinism) so nested Git repos/submodules claim their own artifacts before
+    // any enclosing worktree, and worktrees claim `backend/target` before non-worktree
+    // child roots visit the same directory.
+    let mut sorted_worktree_roots: Vec<NonRootAbsPath> = worktree_map.keys().cloned().collect();
+    sorted_worktree_roots.sort_by(|left, right| {
+        let left_depth = left.as_path().components().count();
+        let right_depth = right.as_path().components().count();
+        right_depth.cmp(&left_depth).then_with(|| {
+            left.as_os_str()
+                .as_bytes()
+                .cmp(right.as_os_str().as_bytes())
+        })
+    });
+
+    let mut ordered_roots: Vec<(NonRootAbsPath, Option<NonRootAbsPath>)> = Vec::with_capacity(
+        sorted_worktree_roots
+            .len()
+            .saturating_add(discovered_roots.len()),
+    );
+    for wt_path in sorted_worktree_roots {
+        ordered_roots.push((wt_path.clone(), Some(wt_path)));
+    }
+    for root in &discovered_roots {
+        if !worktree_map.contains_key(root) {
+            ordered_roots.push((root.clone(), None));
+        }
+    }
+    assert!(ordered_roots.len() <= CANDIDATES_MAX.saturating_mul(2));
+
+    // Also inspect direct `result` / `result-*` symlinks inside worktree roots discovered
+    // at depth >= `PROJECTS_DISCOVERY_DEPTH_MAX` (or via `git worktree list`) that were
+    // not enumerated as parent directories during BFS above.
+    for (root, _) in &ordered_roots {
+        if visited_for_results.contains(root.as_abs()) {
+            continue;
+        }
+        if entries_visited_count > PROJECTS_WALK_ENTRIES_MAX {
+            break;
+        }
+        visited_for_results.insert(root.as_abs().clone());
+        let Ok(read_dir) = fs::read_dir(root.as_path()) else {
+            continue;
+        };
+        for entry_result in read_dir {
+            entries_visited_count = entries_visited_count.saturating_add(1);
+            if entries_visited_count > PROJECTS_WALK_ENTRIES_MAX {
+                if !entries_limit_warned {
+                    entries_limit_warned = true;
+                    log(&format!(
+                        "warning: scan {}: exceeded {PROJECTS_WALK_ENTRIES_MAX} entries limit; continuing with discovered candidates",
+                        projects_dir.display()
+                    ));
+                }
+                break;
+            }
+            let Ok(entry) = entry_result else {
+                continue;
+            };
+            let file_name_os = entry.file_name();
+            let file_name_lossy = file_name_os.to_string_lossy();
+            if file_name_lossy != "result" && !file_name_lossy.starts_with("result-") {
+                continue;
+            }
+            let Ok(entry_name) = EntryName::try_from_os_str(&file_name_os) else {
+                continue;
+            };
+            let Ok(entry_path) = root.join_entry(&entry_name) else {
+                continue;
+            };
+            let Ok(entry_meta) = fs::symlink_metadata(entry_path.as_path()) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() {
+                maybe_collect_stale_result_symlink(
+                    projects_dir,
+                    &entry_path,
+                    &file_name_lossy,
+                    &entry_meta,
+                    result_mtime_max_ns,
+                    &mut seen_result_paths,
+                    &mut result.stale_results,
+                    &mut candidates_limit_warned,
+                );
+            }
+        }
+    }
+
+    let mut seen_tombstones: HashSet<NonRootAbsPath> = HashSet::new();
+    let mut seen_artifacts: HashSet<NonRootAbsPath> = HashSet::new();
+    let mut pending_artifacts: Vec<PendingArtifact> = Vec::new();
+
+    for (root, worktree) in &ordered_roots {
+        for rel_str in CARGO_TOMBSTONE_REL_PATHS {
+            let Some(path) = probe_real_subdir_no_symlinks(root, Path::new(rel_str)) else {
+                continue;
+            };
+            if !seen_tombstones.insert(path.clone()) {
+                continue;
+            }
+            if is_target_tombstone(&path) {
+                if result.target_tombstones.len() < CANDIDATES_MAX {
+                    let size_bytes = dir_disk_usage(&path);
+                    result
+                        .target_tombstones
+                        .push(TargetTombstoneCandidate { path, size_bytes });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
+            }
+        }
+
+        for rel_str in CARGO_TARGET_REL_PATHS {
+            let Some(path) = probe_real_subdir_no_symlinks(root, Path::new(rel_str)) else {
+                continue;
+            };
+            if !seen_artifacts.insert(path.clone()) {
+                continue;
+            }
+            if is_cargo_target_dir(&path) {
+                if pending_artifacts.len() < CANDIDATES_MAX {
+                    pending_artifacts.push(PendingArtifact {
+                        path,
+                        kind: BuildArtifactKind::CargoTarget,
+                        worktree: worktree.clone(),
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
+            }
+        }
+
+        for rel_str in FRONTEND_CACHE_REL_PATHS {
+            let Some(path) = probe_real_subdir_no_symlinks(root, Path::new(rel_str)) else {
+                continue;
+            };
+            if !seen_artifacts.insert(path.clone()) {
+                continue;
+            }
+            if is_frontend_cache_dir(&path) {
+                if pending_artifacts.len() < CANDIDATES_MAX {
+                    pending_artifacts.push(PendingArtifact {
+                        path,
+                        kind: BuildArtifactKind::FrontendCache,
+                        worktree: worktree.clone(),
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
+            }
+        }
+    }
+
+    // Evaluate merged + clean + non-busy eligibility only for worktrees that actually
+    // hold at least one verified build artifact.
+    let merged_clean_idle_worktrees =
+        find_immediately_cleanable_worktrees(git_bin.as_deref(), &pending_artifacts, &worktree_map);
+
+    for pending in pending_artifacts {
+        if pending.kind == BuildArtifactKind::CargoTarget {
+            match probe_cargo_target_locks(&pending.path) {
+                CargoTargetLocks::Held(_) => {}
+                CargoTargetLocks::Locked
+                | CargoTargetLocks::SymlinkOrUnreadable(_)
+                | CargoTargetLocks::UnexpectedError(_)
+                | CargoTargetLocks::LimitExceeded => {
+                    result.targets_skipped_active_count += 1;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(wt_path) = &pending.worktree
+            && let Some((branch, head_oid)) = merged_clean_idle_worktrees.get(wt_path)
+        {
+            if result.target_candidates.len() < CANDIDATES_MAX {
+                let size_bytes = dir_disk_usage(&pending.path);
+                result.target_candidates.push(TargetCandidate {
+                    path: pending.path,
+                    kind: pending.kind,
+                    reason: CleanupReason::MergedWorktree {
+                        worktree: wt_path.clone(),
+                        branch: branch.clone(),
+                        head_oid: head_oid.clone(),
+                    },
+                    size_bytes,
+                });
+            } else {
+                warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+            }
+            continue;
+        }
+
+        match latest_artifact_mtime_ns(
+            &pending.path,
+            target_mtime_max_ns,
+            TARGET_MTIME_DEPTH_MAX,
+            pending.kind.skip_mtime_children(),
+        ) {
+            TreeFreshness::Stale(mtime_latest_ns) => {
+                if result.target_candidates.len() < CANDIDATES_MAX {
+                    let size_bytes = dir_disk_usage(&pending.path);
+                    result.target_candidates.push(TargetCandidate {
+                        path: pending.path,
+                        kind: pending.kind,
+                        reason: CleanupReason::Idle { mtime_latest_ns },
+                        size_bytes,
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
+            }
+            TreeFreshness::Recent => {
+                result.targets_skipped_recent_count += 1;
+            }
+            TreeFreshness::Unreadable(err) => {
+                result.targets_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped build artifact (unreadable): {} ({err})",
+                    pending.path.display()
+                ));
+            }
+            TreeFreshness::LimitExceeded => {
+                result.targets_skipped_unreadable_count += 1;
+                log(&format!(
+                    "warning: skipped build artifact (walk limit exceeded): {}",
+                    pending.path.display()
+                ));
             }
         }
     }
@@ -794,7 +1096,10 @@ pub fn scan_projects(
     result.stale_results.sort_by_key(|&(_, mtime_ns)| mtime_ns);
     result
         .target_candidates
-        .sort_by_key(|candidate| candidate.mtime_latest_ns);
+        .sort_by_key(|candidate| match &candidate.reason {
+            CleanupReason::MergedWorktree { .. } => (0u8, i128::MIN),
+            CleanupReason::Idle { mtime_latest_ns } => (1u8, *mtime_latest_ns),
+        });
 
     assert!(result.stale_results.len() <= CANDIDATES_MAX);
     assert!(result.target_candidates.len() <= CANDIDATES_MAX);
@@ -803,10 +1108,153 @@ pub fn scan_projects(
     result
 }
 
-/// Pure discovery of stale `/tmp/nix-*` directories using single-pass inspection.
+fn warn_candidates_limit_once(projects_dir: &SafeProjectsDir, warned: &mut bool) {
+    if !*warned {
+        *warned = true;
+        log(&format!(
+            "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
+            projects_dir.display()
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_collect_stale_result_symlink(
+    projects_dir: &SafeProjectsDir,
+    entry_path: &NonRootAbsPath,
+    file_name_lossy: &str,
+    entry_meta: &fs::Metadata,
+    result_mtime_max_ns: i128,
+    seen_result_paths: &mut HashSet<NonRootAbsPath>,
+    stale_results: &mut Vec<(NonRootAbsPath, i128)>,
+    candidates_limit_warned: &mut bool,
+) {
+    if (file_name_lossy == "result" || file_name_lossy.starts_with("result-"))
+        && let Ok(link_target) = fs::read_link(entry_path.as_path())
+    {
+        let mtime_ns = metadata_mtime_ns(entry_meta);
+        let target_bytes = link_target.as_os_str().as_bytes();
+        let is_stale_nix_link = target_bytes.len() > b"/nix/store/".len()
+            && target_bytes.starts_with(b"/nix/store/")
+            && mtime_ns <= result_mtime_max_ns;
+        if is_stale_nix_link && seen_result_paths.insert(entry_path.clone()) {
+            if stale_results.len() < CANDIDATES_MAX {
+                stale_results.push((entry_path.clone(), mtime_ns));
+            } else {
+                warn_candidates_limit_once(projects_dir, candidates_limit_warned);
+            }
+        }
+    }
+}
+
+/// Resolve `root/<rel>` only if every component along `rel` is a real directory
+/// (never traversing a symlink).
+fn probe_real_subdir_no_symlinks(root: &NonRootAbsPath, rel: &Path) -> Option<NonRootAbsPath> {
+    assert!(!rel.as_os_str().is_empty(), "rel path must be non-empty");
+    let mut current = root.clone();
+    let mut depth: usize = 0;
+    for component in rel.components() {
+        depth = depth.saturating_add(1);
+        if depth > WALK_DEPTH_MAX {
+            return None;
+        }
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        let name = EntryName::try_from_os_str(part).ok()?;
+        let next = current.join_entry(&name).ok()?;
+        let meta = fs::symlink_metadata(next.as_path()).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        current = next;
+    }
+    assert!(depth > 0);
+    Some(current)
+}
+
+fn find_immediately_cleanable_worktrees(
+    git_bin: Option<&Path>,
+    pending_artifacts: &[PendingArtifact],
+    worktree_map: &HashMap<NonRootAbsPath, GitWorktree>,
+) -> HashMap<NonRootAbsPath, (String, String)> {
+    assert!(pending_artifacts.len() <= CANDIDATES_MAX);
+    let Some(git_path) = git_bin else {
+        return HashMap::new();
+    };
+
+    let mut candidate_wts: Vec<NonRootAbsPath> = Vec::new();
+    let mut seen_wts: HashSet<NonRootAbsPath> = HashSet::new();
+    for artifact in pending_artifacts {
+        if let Some(wt_path) = &artifact.worktree
+            && seen_wts.insert(wt_path.clone())
+        {
+            candidate_wts.push(wt_path.clone());
+        }
+    }
+    if candidate_wts.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut repo_states: HashMap<NonRootAbsPath, RepoBranchState> = HashMap::new();
+    let mut merged_and_clean: Vec<(NonRootAbsPath, String, String)> = Vec::new();
+
+    for wt_path in candidate_wts {
+        let Some(wt) = worktree_map.get(&wt_path) else {
+            continue;
+        };
+        let Some(branch) = wt.branch.as_deref() else {
+            continue;
+        };
+        let Some(head_oid) = wt.head_oid.as_deref() else {
+            continue;
+        };
+        let branch_state = repo_states
+            .entry(wt.repo_dir.clone())
+            .or_insert_with(|| git::inspect_repo_branches(git_path, &wt.repo_dir));
+        if !branch_state.is_branch_merged_or_gone(branch) {
+            continue;
+        }
+        if !git::is_worktree_clean(git_path, &wt_path) {
+            continue;
+        }
+        merged_and_clean.push((wt_path, branch.to_string(), head_oid.to_string()));
+    }
+
+    if merged_and_clean.is_empty() {
+        return HashMap::new();
+    }
+
+    let busy_paths: Vec<NonRootAbsPath> = merged_and_clean
+        .iter()
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    let busy_indices = match sys::find_busy_directories(&busy_paths) {
+        Ok(busy) => busy,
+        Err(err) => {
+            log(&format!(
+                "warning: failed to inspect active processes for merged worktrees: {err}; falling back to idle rule"
+            ));
+            return HashMap::new();
+        }
+    };
+
+    let mut cleanable = HashMap::with_capacity(merged_and_clean.len());
+    for (index, (wt_path, branch, head_oid)) in merged_and_clean.into_iter().enumerate() {
+        if !busy_indices.contains(&index) {
+            cleanable.insert(wt_path, (branch, head_oid));
+        }
+    }
+    assert!(cleanable.len() <= busy_paths.len());
+    cleanable
+}
+
+/// Pure discovery of stale `/tmp/nix-*`, `/tmp/cargo-mutants-*`, and
+/// `/tmp/*-mutants-target` directories using single-pass inspection.
 pub fn scan_stale_nix_tmp_dirs(
     tmp_dir: &NonRootAbsPath,
     tmp_age: AgeDurationNs,
+    mutants_tmp_age: AgeDurationNs,
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
 ) -> TmpScanResult {
@@ -815,7 +1263,8 @@ pub fn scan_stale_nix_tmp_dirs(
         return result;
     }
 
-    let cutoff_ns = tmp_age.cutoff_before(now_ns);
+    let nix_cutoff_ns = tmp_age.cutoff_before(now_ns);
+    let mutants_cutoff_ns = mutants_tmp_age.cutoff_before(now_ns);
 
     let read_dir = match fs::read_dir(tmp_dir.as_path()) {
         Ok(iter) => iter,
@@ -827,12 +1276,15 @@ pub fn scan_stale_nix_tmp_dirs(
         }
     };
 
+    let mut mutants_candidates: Vec<NonRootAbsPath> = Vec::new();
     let mut entries_seen_count: usize = 0;
+    let mut candidates_limit_warned = false;
+
     for entry_result in read_dir {
         entries_seen_count = entries_seen_count.saturating_add(1);
         if entries_seen_count > TMP_DIR_ENTRIES_MAX {
-            result.errors.push_truncated(format!(
-                "scan {}: exceeded {TMP_DIR_ENTRIES_MAX} entries limit",
+            log(&format!(
+                "warning: scan {}: exceeded {TMP_DIR_ENTRIES_MAX} entries limit; continuing with discovered candidates",
                 tmp_dir.display()
             ));
             break;
@@ -844,9 +1296,9 @@ pub fn scan_stale_nix_tmp_dirs(
         let Ok(entry_name) = EntryName::try_from_os_str(&entry.file_name()) else {
             continue;
         };
-        if !is_nix_tmp_dir_name(&entry_name) {
+        let Some(kind) = classify_tmp_dir_name(&entry_name) else {
             continue;
-        }
+        };
 
         let Ok(entry_path) = tmp_dir.join_entry(&entry_name) else {
             continue;
@@ -867,39 +1319,61 @@ pub fn scan_stale_nix_tmp_dirs(
             continue;
         }
 
-        if let Some(pid) = parse_nix_tmp_pid(&entry_name)
-            && sys::is_pid_alive(pid)
-        {
-            result.dirs_skipped_active_count += 1;
-            continue;
-        }
-
-        match inspect_tmp_tree(&entry_path, cutoff_ns) {
-            TreeFreshness::Stale(tree) => {
-                if result.stale_dirs.len() >= CANDIDATES_MAX {
-                    result.errors.push_truncated(format!(
-                        "scan {}: exceeded {CANDIDATES_MAX} candidate limit",
+        match kind {
+            TmpDirKind::Nix => {
+                if let Some(pid) = parse_nix_tmp_pid(&entry_name)
+                    && sys::is_pid_alive(pid)
+                {
+                    result.dirs_skipped_active_count += 1;
+                    continue;
+                }
+                inspect_and_collect_tmp_dir(
+                    tmp_dir,
+                    entry_path,
+                    TmpDirKind::Nix,
+                    nix_cutoff_ns,
+                    &mut result,
+                    &mut candidates_limit_warned,
+                );
+            }
+            TmpDirKind::Mutants => {
+                if mutants_candidates.len() < CANDIDATES_MAX {
+                    mutants_candidates.push(entry_path);
+                } else if !candidates_limit_warned {
+                    candidates_limit_warned = true;
+                    log(&format!(
+                        "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
                         tmp_dir.display()
                     ));
-                    break;
                 }
-                result.stale_dirs.push((entry_path, tree.size_bytes));
             }
-            TreeFreshness::Recent => {
-                result.dirs_skipped_recent_count += 1;
+        }
+    }
+
+    if !mutants_candidates.is_empty() {
+        match sys::find_busy_directories(&mutants_candidates) {
+            Ok(busy_indices) => {
+                for (index, entry_path) in mutants_candidates.into_iter().enumerate() {
+                    if busy_indices.contains(&index) {
+                        result.dirs_skipped_active_count += 1;
+                        continue;
+                    }
+                    inspect_and_collect_tmp_dir(
+                        tmp_dir,
+                        entry_path,
+                        TmpDirKind::Mutants,
+                        mutants_cutoff_ns,
+                        &mut result,
+                        &mut candidates_limit_warned,
+                    );
+                }
             }
-            TreeFreshness::Unreadable(err) => {
-                result.dirs_skipped_unreadable_count += 1;
+            Err(err) => {
+                let skipped = u64::try_from(mutants_candidates.len()).unwrap_or(u64::MAX);
+                result.dirs_skipped_active_count =
+                    result.dirs_skipped_active_count.saturating_add(skipped);
                 log(&format!(
-                    "warning: skipped {} (unreadable): {err}",
-                    entry_path.display()
-                ));
-            }
-            TreeFreshness::LimitExceeded => {
-                result.dirs_skipped_unreadable_count += 1;
-                log(&format!(
-                    "warning: skipped {} (walk depth or entry limit exceeded)",
-                    entry_path.display()
+                    "warning: failed to inspect open files for /tmp mutants dirs: {err}; skipping {skipped} dir(s)"
                 ));
             }
         }
@@ -908,6 +1382,50 @@ pub fn scan_stale_nix_tmp_dirs(
     assert!(result.stale_dirs.len() <= CANDIDATES_MAX);
     assert!(result.errors.len() <= ERRORS_MAX);
     result
+}
+
+fn inspect_and_collect_tmp_dir(
+    tmp_dir: &NonRootAbsPath,
+    entry_path: NonRootAbsPath,
+    kind: TmpDirKind,
+    cutoff_ns: i128,
+    result: &mut TmpScanResult,
+    candidates_limit_warned: &mut bool,
+) {
+    match inspect_tmp_tree(&entry_path, cutoff_ns) {
+        TreeFreshness::Stale(tree) => {
+            if result.stale_dirs.len() < CANDIDATES_MAX {
+                result.stale_dirs.push(TmpCandidate {
+                    path: entry_path,
+                    size_bytes: tree.size_bytes,
+                    kind,
+                });
+            } else if !*candidates_limit_warned {
+                *candidates_limit_warned = true;
+                log(&format!(
+                    "warning: scan {}: exceeded {CANDIDATES_MAX} candidate limit; continuing with discovered candidates",
+                    tmp_dir.display()
+                ));
+            }
+        }
+        TreeFreshness::Recent => {
+            result.dirs_skipped_recent_count += 1;
+        }
+        TreeFreshness::Unreadable(err) => {
+            result.dirs_skipped_unreadable_count += 1;
+            log(&format!(
+                "warning: skipped {} (unreadable): {err}",
+                entry_path.display()
+            ));
+        }
+        TreeFreshness::LimitExceeded => {
+            result.dirs_skipped_unreadable_count += 1;
+            log(&format!(
+                "warning: skipped {} (walk depth or entry limit exceeded)",
+                entry_path.display()
+            ));
+        }
+    }
 }
 
 /// Return existing per-user Nix profile paths to prune generations on.
@@ -947,13 +1465,21 @@ pub fn user_nix_profiles(user_name: &UserName, user_home: &AbsPath) -> Vec<NonRo
     profiles
 }
 
-pub fn is_nix_tmp_dir_name(name: &EntryName) -> bool {
-    let Some(text) = name.to_str() else {
-        return false;
-    };
-    NIX_TMP_PREFIXES
+pub fn classify_tmp_dir_name(name: &EntryName) -> Option<TmpDirKind> {
+    let text = name.to_str()?;
+    if NIX_TMP_PREFIXES
         .iter()
         .any(|prefix| text.starts_with(prefix))
+    {
+        return Some(TmpDirKind::Nix);
+    }
+    if text.starts_with(MUTANTS_TMP_PREFIX) && text.len() > MUTANTS_TMP_PREFIX.len() {
+        return Some(TmpDirKind::Mutants);
+    }
+    if text.ends_with(MUTANTS_TMP_SUFFIX) && text.len() > MUTANTS_TMP_SUFFIX.len() {
+        return Some(TmpDirKind::Mutants);
+    }
+    None
 }
 
 /// Extract non-zero PID from `nix-develop-<pid>-...` and `nix-shell-<pid>-...` directory names.

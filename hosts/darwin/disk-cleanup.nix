@@ -1,5 +1,5 @@
-# Hourly threshold-triggered cleanup for safe Nix and Rust artifacts on macOS
-# (shared by macbook and work-macbook).
+# Every-15-minute threshold-triggered cleanup for safe Nix and Rust artifacts on
+# macOS (shared by macbook and work-macbook).
 #
 # Runs as a root launchd daemon so it can prune old nix-darwin system
 # generations under /nix/var/nix/profiles/system as well as run
@@ -24,8 +24,13 @@ in {
       "--user"
       user
     ];
-    # Hourly at :17; launchd coalesces missed runs when the Mac wakes from sleep.
-    StartCalendarInterval = [{Minute = 17;}];
+    # Every 15 minutes; launchd coalesces missed runs when the Mac wakes from sleep.
+    StartCalendarInterval = [
+      {Minute = 2;}
+      {Minute = 17;}
+      {Minute = 32;}
+      {Minute = 47;}
+    ];
     LowPriorityIO = true;
     LowPriorityBackgroundIO = true;
     Nice = 10;
