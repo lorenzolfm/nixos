@@ -11,6 +11,7 @@
   common = [
     # The skills CLI writes the lock file and the installed skills here.
     ".agents"
+    ".cargo/config.toml"
     ".claude/commands"
     # Claude Code rewrites this file, which is why every link is live.
     ".claude/settings.json"

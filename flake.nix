@@ -83,6 +83,7 @@
     treefmt = forAllSystems (
       system: treefmt-nix.lib.evalModule nixpkgs.legacyPackages.${system} ./treefmt.nix
     );
+    configurationRevision = self.rev or self.dirtyRev or null;
   in {
     formatter = forAllSystems (system: treefmt.${system}.config.build.wrapper);
 
@@ -101,6 +102,7 @@
       specialArgs = {
         inherit
           claude-code
+          configurationRevision
           rust-overlay
           llm-agents
           wt
@@ -121,6 +123,7 @@
           specialArgs = {
             inherit
               claude-code
+              configurationRevision
               rust-overlay
               llm-agents
               wt
