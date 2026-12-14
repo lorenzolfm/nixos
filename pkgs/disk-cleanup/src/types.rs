@@ -43,10 +43,47 @@ pub enum CleanupStrategy {
     Pressure {
         target_free_bytes: u64,
         threshold: ThresholdPercent,
+        emergency: EmergencyFloor,
     },
     AgeBased {
         target_age: AgeDurationNs,
     },
+}
+
+/// Last-resort tier under pressure: when free space is below a hard floor, Rust `target/`
+/// dirs that are normally protected (running `lune` flow, open shell or process, active
+/// Cargo build lock) become eligible too, largest first, until free space is back at the floor.
+///
+/// Only `Armed` when free space was already below the floor at the start of the run, so a
+/// healthy-enough disk never breaks an active build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmergencyFloor {
+    Disarmed,
+    Armed { floor_free_bytes: u64 },
+}
+
+impl EmergencyFloor {
+    /// Arm the floor when `available_bytes` is below `floor_free_gib` (0 disables the tier).
+    pub fn arm(available_bytes: u64, floor_free_gib: TargetFreeGib) -> Self {
+        let floor_free_bytes = floor_free_gib.as_bytes();
+        if floor_free_bytes > 0 && available_bytes < floor_free_bytes {
+            Self::Armed { floor_free_bytes }
+        } else {
+            Self::Disarmed
+        }
+    }
+
+    pub const fn is_armed(self) -> bool {
+        matches!(self, Self::Armed { .. })
+    }
+
+    /// True once `available_bytes` has climbed back to the floor (always true when disarmed).
+    pub const fn is_met(self, available_bytes: u64) -> bool {
+        match self {
+            Self::Disarmed => true,
+            Self::Armed { floor_free_bytes } => available_bytes >= floor_free_bytes,
+        }
+    }
 }
 
 /// Recency cutoff for filesystem tree inspection, eliminating `i128::MAX` sentinels.

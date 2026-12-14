@@ -31,9 +31,9 @@ use crate::sys::{
     self, CargoTargetLocks, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent, MtimeCutoff,
-    NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy,
-    TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent,
+    EmergencyFloor, MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity,
+    SafeProjectsDir, TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -469,11 +469,16 @@ pub fn run_user_phase(
         CleanupStrategy::Pressure {
             target_free_bytes,
             threshold,
+            emergency,
         } => {
             args.push(OsString::from("--_target-free-bytes"));
             args.push(OsString::from(format!("{target_free_bytes}")));
             args.push(OsString::from("--_pressure-threshold"));
             args.push(OsString::from(format!("{threshold}")));
+            if let EmergencyFloor::Armed { floor_free_bytes } = emergency {
+                args.push(OsString::from("--_emergency-floor-bytes"));
+                args.push(OsString::from(format!("{floor_free_bytes}")));
+            }
         }
         CleanupStrategy::AgeBased { target_age } => {
             args.push(OsString::from("--_target-age-ns"));
@@ -684,6 +689,7 @@ pub fn log_user_dry_run(
     }
 
     let mut target_reached = false;
+    let mut emergency_floor_reached = false;
     for candidate in &scan.target_candidates {
         let label = candidate.kind.label();
         if target_reached {
@@ -693,9 +699,26 @@ pub fn log_user_dry_run(
             ));
             continue;
         }
+        if candidate.reason.is_emergency() && !emergency_floor_reached {
+            emergency_floor_reached = match (strategy, baseline_usage.as_ref()) {
+                (CleanupStrategy::Pressure { emergency, .. }, Some(base)) => {
+                    emergency.is_met(base.simulate_freed(simulated_freed_bytes).available_bytes)
+                }
+                _ => true,
+            };
+        }
+        if candidate.reason.is_emergency() && emergency_floor_reached {
+            log(&format!(
+                "[dry-run] would skip {label} (emergency floor reached; {}): {}",
+                emergency_protection(&candidate.reason),
+                candidate.path.display()
+            ));
+            continue;
+        }
         if let CleanupStrategy::Pressure {
             target_free_bytes,
             threshold,
+            ..
         } = strategy
             && let Some(ref base) = baseline_usage
         {
@@ -736,6 +759,7 @@ pub fn log_user_dry_run(
             CleanupStrategy::Pressure {
                 target_free_bytes,
                 threshold,
+                ..
             },
             Some(base),
         ) => {
@@ -778,6 +802,20 @@ fn format_candidate_reason(reason: &CleanupReason, now_ns: TimestampNs) -> Strin
         } => {
             format!("idle {}", format_age(now_ns.age_since(*mtime_latest_ns)))
         }
+        CleanupReason::Emergency { protection, .. } => emergency_reason_text(protection),
+    }
+}
+
+fn emergency_reason_text(protection: &str) -> String {
+    format!("EMERGENCY below free-space floor, despite {protection}")
+}
+
+fn emergency_protection(reason: &CleanupReason) -> &str {
+    match reason {
+        CleanupReason::Emergency { protection, .. } => protection,
+        CleanupReason::MergedWorktree { .. }
+        | CleanupReason::PressureLru { .. }
+        | CleanupReason::Idle { .. } => "not an emergency candidate",
     }
 }
 
@@ -893,6 +931,7 @@ pub fn apply_user_cleanup(
 
     let git_bin = process::find_executable_in_path("git");
     let mut target_reached = false;
+    let mut emergency_floor_reached = false;
 
     for candidate in &scan.target_candidates {
         let label = candidate.kind.label();
@@ -912,6 +951,7 @@ pub fn apply_user_cleanup(
         if let CleanupStrategy::Pressure {
             target_free_bytes,
             threshold,
+            ..
         } = strategy
         {
             let tracked_freed = stats
@@ -941,6 +981,41 @@ pub fn apply_user_cleanup(
                 continue;
             }
         }
+        if candidate.reason.is_emergency() {
+            if !emergency_floor_reached {
+                let tracked_freed = stats
+                    .targets_removed
+                    .freed_bytes()
+                    .saturating_add(stats.frontend_caches_removed.freed_bytes());
+                let live_usage = current_watch_usage(
+                    watch_path,
+                    baseline_usage.as_ref(),
+                    tracked_freed,
+                    &mut stat_warned,
+                );
+                // Fail closed: without a reading, never break an active build.
+                emergency_floor_reached = match (strategy, live_usage) {
+                    (CleanupStrategy::Pressure { emergency, .. }, Some(current)) => {
+                        emergency.is_met(current.available_bytes)
+                    }
+                    _ => true,
+                };
+                if emergency_floor_reached {
+                    log(
+                        "free space is at or above the emergency floor; stopping emergency cleanup",
+                    );
+                }
+            }
+            if emergency_floor_reached {
+                log(&format!(
+                    "skipped {label} (emergency floor reached; {}): {}",
+                    emergency_protection(&candidate.reason),
+                    candidate.path.display()
+                ));
+                stats.targets_skipped_active_count += 1;
+                continue;
+            }
+        }
 
         let size_text = format_bytes(candidate.size_bytes);
 
@@ -949,8 +1024,10 @@ pub fn apply_user_cleanup(
                 // Acquire and HOLD every Cargo lock under `target/` across marker re-verification,
                 // eligibility re-check, and the rename to a tombstone, so no build is running when
                 // `target/` leaves Cargo's path. A build that starts afterwards gets a fresh `target/`.
+                // Below the emergency floor, an active build does not stop the delete.
                 let held_cargo_locks = match probe_cargo_target_locks(&candidate.path) {
-                    CargoTargetLocks::Held(locks) => locks,
+                    CargoTargetLocks::Held(locks) => Some(locks),
+                    CargoTargetLocks::Locked if candidate.reason.is_emergency() => None,
                     CargoTargetLocks::Locked
                     | CargoTargetLocks::SymlinkOrUnreadable(_)
                     | CargoTargetLocks::UnexpectedError(_)
@@ -995,7 +1072,11 @@ pub fn apply_user_cleanup(
                             continue;
                         }
                     };
-                let tombstone = match opened.rename_to_tombstone(&held_cargo_locks) {
+                let renamed = match &held_cargo_locks {
+                    Some(locks) => opened.rename_to_tombstone(locks),
+                    None => opened.rename_to_tombstone_during_build(),
+                };
+                let tombstone = match renamed {
                     Ok(tombstone) => tombstone,
                     Err(err) => {
                         stats.errors.push_truncated(format!(
@@ -1078,6 +1159,7 @@ pub fn apply_user_cleanup(
             CleanupStrategy::Pressure {
                 target_free_bytes,
                 threshold,
+                ..
             } => {
                 let tracked_freed = stats
                     .targets_removed
@@ -1166,6 +1248,12 @@ fn recheck_candidate_eligibility(
 ) -> Option<String> {
     let label = kind.label();
     let scope_dir = reason.scope_dir();
+
+    // Emergency candidates are active by definition: the activity re-checks below would
+    // only re-confirm the protection the emergency floor is overriding.
+    if let CleanupReason::Emergency { protection, .. } = reason {
+        return Some(emergency_reason_text(protection));
+    }
 
     // Always re-verify active processes (open editor/shell) right before deletion.
     match sys::is_dir_busy(scope_dir) {
@@ -1257,6 +1345,7 @@ fn recheck_candidate_eligibility(
             let age = format_age(cutoffs.now_ns().age_since(*mtime_latest_ns));
             Some(format!("idle {age}, pressure"))
         }
+        CleanupReason::Emergency { protection, .. } => Some(emergency_reason_text(protection)),
         CleanupReason::Idle { cutoff_ns, .. } => {
             match latest_artifact_mtime_ns(
                 candidate_path,
@@ -1396,6 +1485,7 @@ pub fn remove_stale_tmp_dirs(
             if let CleanupStrategy::Pressure {
                 target_free_bytes,
                 threshold,
+                ..
             } = strategy
                 && let Some(ref base) = baseline_usage
             {
@@ -1439,6 +1529,7 @@ pub fn remove_stale_tmp_dirs(
         if let CleanupStrategy::Pressure {
             target_free_bytes,
             threshold,
+            ..
         } = strategy
         {
             let live_usage = current_watch_usage(

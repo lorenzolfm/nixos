@@ -157,6 +157,13 @@ pub enum CleanupReason {
         mtime_latest_ns: i128,
         cutoff_ns: i128,
     },
+    /// Free space is below the emergency floor: a Rust `target/` deleted despite an
+    /// activity protection (running `lune` flow, open shell, active Cargo build), so the
+    /// disk never fills. Deleted last, largest first, only while still below the floor.
+    Emergency {
+        scope_dir: NonRootAbsPath,
+        protection: String,
+    },
 }
 
 /// Largest least-recently-used eviction score (`size_bytes * idle_seconds.max(1)`).
@@ -177,11 +184,15 @@ impl CleanupReason {
     pub fn scope_dir(&self) -> &NonRootAbsPath {
         match self {
             Self::MergedWorktree { worktree, .. } => worktree,
-            Self::PressureLru { scope_dir, .. } | Self::Idle { scope_dir, .. } => scope_dir,
+            Self::PressureLru { scope_dir, .. }
+            | Self::Idle { scope_dir, .. }
+            | Self::Emergency { scope_dir, .. } => scope_dir,
         }
     }
 
-    pub const fn mtime_latest_ns(&self) -> i128 {
+    /// Latest mtime seen inside the artifact; `None` for emergency candidates, which are
+    /// active by definition and ranked by size alone.
+    pub const fn mtime_latest_ns(&self) -> Option<i128> {
         match self {
             Self::MergedWorktree {
                 mtime_latest_ns, ..
@@ -191,9 +202,85 @@ impl CleanupReason {
             }
             | Self::Idle {
                 mtime_latest_ns, ..
-            } => *mtime_latest_ns,
+            } => Some(*mtime_latest_ns),
+            Self::Emergency { .. } => None,
         }
     }
+
+    /// Eviction tier: merged worktrees first, then idle/LRU candidates, emergency last.
+    const fn tier(&self) -> u8 {
+        match self {
+            Self::MergedWorktree { .. } => 0,
+            Self::PressureLru { .. } | Self::Idle { .. } => 1,
+            Self::Emergency { .. } => 2,
+        }
+    }
+
+    pub const fn is_emergency(&self) -> bool {
+        matches!(self, Self::Emergency { .. })
+    }
+}
+
+/// Why a build artifact must not be deleted right now.
+enum ArtifactProtection {
+    Clear,
+    /// Something is (or may be) using it; overridable below the emergency floor.
+    Active(String),
+    /// Its Cargo locks cannot be inspected safely; never overridden.
+    Unverifiable(String),
+}
+
+/// Evaluate the activity protections for one candidate, failing closed when a probe failed.
+fn artifact_protection(
+    pending: &PendingArtifact,
+    busy_scopes: Option<&HashSet<NonRootAbsPath>>,
+    active_flows: &ActiveLuneFlows,
+) -> ArtifactProtection {
+    let Some(busy_set) = busy_scopes else {
+        return ArtifactProtection::Active("active-process inspection failed".to_string());
+    };
+
+    let canon_scope = fs::canonicalize(pending.scope_dir.as_path()).ok();
+    let canon_candidate = fs::canonicalize(pending.path.as_path()).ok();
+    match active_flows.protection_for(
+        &pending.scope_dir,
+        canon_scope.as_deref(),
+        Some(&pending.path),
+        canon_candidate.as_deref(),
+    ) {
+        LuneProtection::Clear => {}
+        LuneProtection::ActiveFlow(badge) => {
+            return ArtifactProtection::Active(format!("running lune flow: {badge}"));
+        }
+        LuneProtection::ProbeUnavailable(_) => {
+            return ArtifactProtection::Active("lune flow list unavailable".to_string());
+        }
+    }
+
+    if busy_set.contains(&pending.scope_dir) {
+        return ArtifactProtection::Active(format!(
+            "open editor/shell or active process in {}",
+            pending.scope_dir.display()
+        ));
+    }
+
+    if pending.kind == BuildArtifactKind::CargoTarget {
+        match probe_cargo_target_locks(&pending.path) {
+            CargoTargetLocks::Held(_) => {}
+            CargoTargetLocks::Locked => {
+                return ArtifactProtection::Active("active Cargo build lock".to_string());
+            }
+            CargoTargetLocks::SymlinkOrUnreadable(_)
+            | CargoTargetLocks::UnexpectedError(_)
+            | CargoTargetLocks::LimitExceeded => {
+                return ArtifactProtection::Unverifiable(
+                    "Cargo lock unreadable or limit exceeded".to_string(),
+                );
+            }
+        }
+    }
+
+    ArtifactProtection::Clear
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +294,8 @@ pub struct TargetCandidate {
 impl TargetCandidate {
     /// Largest least-recently-used eviction score (`size_bytes * idle_seconds.max(1)`).
     pub fn pressure_priority_score(&self, now_ns: TimestampNs) -> u128 {
-        compute_pressure_priority_score(self.size_bytes, self.reason.mtime_latest_ns(), now_ns)
+        let mtime_latest_ns = self.reason.mtime_latest_ns().unwrap_or(now_ns.as_i128());
+        compute_pressure_priority_score(self.size_bytes, mtime_latest_ns, now_ns)
     }
 }
 
@@ -1207,82 +1295,53 @@ pub fn scan_projects_with_flows(
         busy_scopes.as_ref(),
     );
 
+    let emergency_armed = matches!(
+        config.strategy,
+        CleanupStrategy::Pressure { emergency, .. } if emergency.is_armed()
+    );
+
     for pending in pending_artifacts {
         let label = pending.kind.label();
 
-        // 1. Fail closed when active-process inspection could not run.
-        let Some(ref busy_set) = busy_scopes else {
-            result.targets_skipped_active_count += 1;
-            log(&format!(
-                "skipped {label} (active-process inspection failed): {}",
-                pending.path.display()
-            ));
-            continue;
+        // 1-4. Activity protections: running `lune` flow, open editor/shell, active Cargo
+        //      build, or an activity probe that failed (fail closed). Below the emergency
+        //      floor, a protected Rust `target/` becomes a last-resort candidate instead.
+        let protection = match artifact_protection(&pending, busy_scopes.as_ref(), active_flows) {
+            ArtifactProtection::Clear => None,
+            ArtifactProtection::Unverifiable(why) => {
+                result.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} ({why}): {}",
+                    pending.path.display()
+                ));
+                continue;
+            }
+            ArtifactProtection::Active(why) => Some(why),
         };
-
-        // 2. Protect any candidate with a running `lune` flow (or fail closed if the
-        //    `lune flow list` probe failed while `luned` is running).
-        let canon_scope = fs::canonicalize(pending.scope_dir.as_path()).ok();
-        let canon_candidate = fs::canonicalize(pending.path.as_path()).ok();
-        match active_flows.protection_for(
-            &pending.scope_dir,
-            canon_scope.as_deref(),
-            Some(&pending.path),
-            canon_candidate.as_deref(),
-        ) {
-            LuneProtection::Clear => {}
-            LuneProtection::ActiveFlow(badge) => {
+        if let Some(why) = protection {
+            if emergency_armed && pending.kind == BuildArtifactKind::CargoTarget {
+                if result.target_candidates.len() < CANDIDATES_MAX {
+                    let size_bytes = dir_disk_usage(&pending.path);
+                    result.target_candidates.push(TargetCandidate {
+                        path: pending.path,
+                        kind: pending.kind,
+                        reason: CleanupReason::Emergency {
+                            scope_dir: pending.scope_dir,
+                            protection: why,
+                        },
+                        size_bytes,
+                    });
+                } else {
+                    warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                }
+            } else {
                 result.targets_skipped_active_count += 1;
                 log(&format!(
-                    "skipped {label} (running lune flow: {badge}): {}",
+                    "skipped {label} ({why}): {}",
                     pending.path.display()
                 ));
-                continue;
             }
-            LuneProtection::ProbeUnavailable(_) => {
-                result.targets_skipped_active_count += 1;
-                log(&format!(
-                    "skipped {label} (lune flow list unavailable): {}",
-                    pending.path.display()
-                ));
-                continue;
-            }
-        }
-
-        // 3. Protect any worktree/project with an open editor, shell, or active process.
-        if busy_set.contains(&pending.scope_dir) {
-            result.targets_skipped_active_count += 1;
-            log(&format!(
-                "skipped {label} (open editor/shell or active process in {}): {}",
-                pending.scope_dir.display(),
-                pending.path.display()
-            ));
             continue;
-        }
-
-        // 4. Protect any Cargo `target/` with an active build lock.
-        if pending.kind == BuildArtifactKind::CargoTarget {
-            match probe_cargo_target_locks(&pending.path) {
-                CargoTargetLocks::Held(_) => {}
-                CargoTargetLocks::Locked => {
-                    result.targets_skipped_active_count += 1;
-                    log(&format!(
-                        "skipped {label} (active Cargo build lock): {}",
-                        pending.path.display()
-                    ));
-                    continue;
-                }
-                CargoTargetLocks::SymlinkOrUnreadable(_)
-                | CargoTargetLocks::UnexpectedError(_)
-                | CargoTargetLocks::LimitExceeded => {
-                    result.targets_skipped_active_count += 1;
-                    log(&format!(
-                        "skipped {label} (Cargo lock unreadable or limit exceeded): {}",
-                        pending.path.display()
-                    ));
-                    continue;
-                }
-            }
         }
 
         // 5. Tier 0: clean, idle worktree whose branch is already merged or deleted upstream.
@@ -1440,18 +1499,12 @@ pub fn scan_projects_with_flows(
     });
     let now_ns = config.now_ns;
     result.target_candidates.sort_by(|left, right| {
-        let left_tier: u8 = match &left.reason {
-            CleanupReason::MergedWorktree { .. } => 0,
-            CleanupReason::PressureLru { .. } | CleanupReason::Idle { .. } => 1,
-        };
-        let right_tier: u8 = match &right.reason {
-            CleanupReason::MergedWorktree { .. } => 0,
-            CleanupReason::PressureLru { .. } | CleanupReason::Idle { .. } => 1,
-        };
+        let left_tier = left.reason.tier();
+        let right_tier = right.reason.tier();
         left_tier
             .cmp(&right_tier)
             .then_with(|| {
-                if left_tier == 0 {
+                if left_tier == 0 || left_tier == 2 {
                     right.size_bytes.cmp(&left.size_bytes).then_with(|| {
                         left.reason
                             .mtime_latest_ns()
