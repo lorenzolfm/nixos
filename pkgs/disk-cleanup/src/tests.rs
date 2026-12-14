@@ -19,29 +19,36 @@ use crate::cleanup::{
 use crate::cli::{CliCommand, ParseOutcome, UserPhaseWorkerArgs, parse_args_with_user_resolver};
 use crate::constants::{
     AGE_DAYS_MAX, CACHEDIR_TAG_SIGNATURE_BYTES, CLI_ARGS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
-    NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
+    LUNE_FLOWS_MAX, NANOS_PER_SECOND, SUBPROCESS_LINE_BYTES_MAX, SUBPROCESS_OUTPUT_BYTES_MAX,
     TARGET_MTIME_DEPTH_MAX, TARGET_SKIP_MTIME_CHILDREN, TARGET_TOMBSTONE_NAME, USER_GROUPS_MAX,
     WALK_DEPTH_MAX,
 };
 use crate::git;
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
+use crate::lune::{ActiveLuneFlows, LuneProtection, is_flow_badge_running, parse_lune_flow_list};
 use crate::process::{
     CommandOptions, CommandOutcome, PrivilegeDrop, ProcessExit, StderrConfig, StdoutCapture,
     StdoutConfig, run_command_streaming,
 };
 use crate::scan::{
     DiskUsage, ProjectScanConfig, TmpCandidate, TmpDirKind, TreeFreshness, compute_disk_usage,
-    default_lock_path, inspect_tmp_tree, is_cargo_target_dir, latest_artifact_mtime_ns,
-    parse_nix_tmp_pid, probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs,
+    compute_target_free_bytes, default_lock_path, inspect_tmp_tree, is_cargo_target_dir,
+    is_free_space_target_met, latest_artifact_mtime_ns, parse_nix_tmp_pid,
+    probe_cargo_target_locks, scan_projects, scan_projects_with_flows, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
     self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
     OpenedRmtreeDir, RmtreeError, UnsafeReason, safe_rmtree, safe_rmtree_with_batch_max,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, EntryName, NixGcAgeDays,
-    NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy,
-    ThresholdPercent, TimestampNs, UserName, finite_non_negative_seconds_to_ns,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent, EntryName,
+    MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir,
+    TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
+    finite_non_negative_seconds_to_ns,
+};
+
+const DEFAULT_AGE_STRATEGY: CleanupStrategy = CleanupStrategy::AgeBased {
+    target_age: AgeDurationNs::DEFAULT_TARGET,
 };
 
 static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -272,8 +279,9 @@ fn stale_nix_result_symlink_safety() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -315,7 +323,7 @@ fn rust_target_cleanup_order_recency_and_markers() {
         &ProjectScanConfig {
             now_ns: fx.now_ns,
             result_age: AgeDurationNs::DEFAULT_RESULT,
-            target_age: AgeDurationNs::DEFAULT_TARGET,
+            strategy: DEFAULT_AGE_STRATEGY,
         },
     );
     let candidate_paths: Vec<NonRootAbsPath> = scan
@@ -329,8 +337,9 @@ fn rust_target_cleanup_order_recency_and_markers() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -395,8 +404,9 @@ fn rust_target_holds_and_skips_active_cargo_lock() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -496,11 +506,14 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
 
     let stats = clean_nix_tmp_dirs(
         &tmp_dir,
+        tmp_dir.as_abs(),
         AgeDurationNs::DEFAULT_TMP,
         AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        DEFAULT_AGE_STRATEGY,
         CleanupMode::Apply,
         fx.now_ns,
         None,
+        0,
     );
     assert_eq!(stats.dirs_removed.count(), 1);
     assert_eq!(stats.dirs_skipped_active_count, 2);
@@ -554,8 +567,9 @@ fn dry_run_preserves_everything() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::DryRun,
         now_ns: fx.now_ns,
@@ -593,8 +607,9 @@ fn skips_hidden_and_unreadable_directories() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -707,24 +722,30 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
     let future_now =
         TimestampNs::try_new(fx.now_ns.as_i128() + NANOS_PER_SECOND).expect("future_now");
     let zero_age = AgeDurationNs::try_from_ns(0).expect("zero age");
-    let cutoffs = TmpCleanupCutoffs::new(future_now, zero_age, zero_age);
+    let cutoffs = TmpCleanupCutoffs::new(future_now, zero_age, zero_age, false);
     remove_stale_tmp_dirs(
         &tmp_dir,
+        tmp_dir.as_abs(),
         &[
             TmpCandidate {
                 path: first_swapped.clone(),
                 size_bytes: 4096,
+                mtime_latest_ns: fx.now_ns.as_i128(),
                 kind: TmpDirKind::Nix,
             },
             TmpCandidate {
                 path: second_real.clone(),
                 size_bytes: 4096,
+                mtime_latest_ns: fx.now_ns.as_i128(),
                 kind: TmpDirKind::Nix,
             },
         ],
+        DEFAULT_AGE_STRATEGY,
         CleanupMode::Apply,
         cutoffs,
+        future_now,
         None,
+        0,
         &mut stats,
     );
 
@@ -955,7 +976,7 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
         assert!(matches!(
             latest_artifact_mtime_ns(
                 &target,
-                fx.now_ns.as_i128(),
+                MtimeCutoff::AtMost(fx.now_ns.as_i128()),
                 TARGET_MTIME_DEPTH_MAX,
                 TARGET_SKIP_MTIME_CHILDREN,
             ),
@@ -966,7 +987,9 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
             &ProjectScanConfig {
                 now_ns: fx.now_ns,
                 result_age: AgeDurationNs::DEFAULT_RESULT,
-                target_age: AgeDurationNs::try_from_ns(0).expect("0ns"),
+                strategy: CleanupStrategy::AgeBased {
+                    target_age: AgeDurationNs::try_from_ns(0).expect("0ns"),
+                },
             },
         );
         assert!(scan.target_candidates.is_empty());
@@ -989,13 +1012,17 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
         chmod(&inner, 0o000);
 
         assert!(matches!(
-            inspect_tmp_tree(&stale, fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND),
+            inspect_tmp_tree(
+                &stale,
+                MtimeCutoff::AtMost(fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND)
+            ),
             TreeFreshness::Unreadable(_)
         ));
         let tmp_scan = scan_stale_nix_tmp_dirs(
             &tmp_dir,
             AgeDurationNs::DEFAULT_TMP,
             AgeDurationNs::DEFAULT_MUTANTS_TMP,
+            false,
             fx.now_ns,
             None,
         );
@@ -1020,7 +1047,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
     let scan_config = ProjectScanConfig {
         now_ns: fx.now_ns,
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
     };
     let scan = scan_projects(&projects, &scan_config);
     assert_eq!(scan.stale_results.len(), 1);
@@ -1040,14 +1067,12 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
 
     let stats = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &scan,
         &[],
         NixGcAgeDays::DEFAULT,
-        UserCleanupCutoffs::new(
-            fx.now_ns,
-            AgeDurationNs::DEFAULT_RESULT,
-            AgeDurationNs::DEFAULT_TARGET,
-        ),
+        DEFAULT_AGE_STRATEGY,
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
     );
     assert_eq!(stats.result_links_removed_count, 0);
@@ -1072,6 +1097,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         &tmp_dir,
         AgeDurationNs::DEFAULT_TMP,
         AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        false,
         fx.now_ns,
         None,
     );
@@ -1086,13 +1112,18 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         fx.now_ns,
         AgeDurationNs::DEFAULT_TMP,
         AgeDurationNs::DEFAULT_TMP,
+        false,
     );
     remove_stale_tmp_dirs(
         &tmp_dir,
+        tmp_dir.as_abs(),
         &tmp_scan.stale_dirs,
+        DEFAULT_AGE_STRATEGY,
         CleanupMode::Apply,
         cutoffs,
+        fx.now_ns,
         None,
+        0,
         &mut tmp_stats,
     );
     assert_eq!(tmp_stats.dirs_removed, RemovedBatch::None);
@@ -1405,15 +1436,21 @@ fn threshold_trigger_and_notification_decisions() {
         used_percent: DiskPercent::try_new(50).expect("50%"),
     };
     assert_eq!(
-        decide_trigger(&below, ThresholdPercent::DEFAULT, false),
-        TriggerDecision::SkipBelowThreshold
-    );
-    assert_eq!(
-        decide_trigger(&below, ThresholdPercent::DEFAULT, true),
-        TriggerDecision::Run {
-            trigger_description: "forced at 50%".to_string()
+        decide_trigger(
+            &below,
+            ThresholdPercent::DEFAULT,
+            TargetFreeGib::ZERO,
+            false
+        ),
+        TriggerDecision::SkipAboveTarget {
+            target_free_bytes: 150 * gib,
         }
     );
+    assert!(matches!(
+        decide_trigger(&below, ThresholdPercent::DEFAULT, TargetFreeGib::ZERO, true),
+        TriggerDecision::RunForced { ref trigger_description }
+            if trigger_description.contains("forced at 50%")
+    ));
 
     let before = DiskUsage {
         path: AbsPath::root(),
@@ -1429,12 +1466,13 @@ fn threshold_trigger_and_notification_decisions() {
         available_bytes: 200 * gib,
         used_percent: DiskPercent::try_new(80).expect("80%"),
     };
-    assert_eq!(
-        decide_trigger(&before, ThresholdPercent::DEFAULT, false),
-        TriggerDecision::Run {
-            trigger_description: "triggered at 90% >= 85%".to_string()
-        }
-    );
+    assert!(matches!(
+        decide_trigger(&before, ThresholdPercent::DEFAULT, TargetFreeGib::ZERO, false),
+        TriggerDecision::RunPressure {
+            target_free_bytes,
+            ..
+        } if target_free_bytes == 150 * gib
+    ));
 
     let mut user_stats = UserPhaseStats::new(CleanupMode::Apply);
     user_stats.targets_removed.record(8192);
@@ -1633,7 +1671,7 @@ fn fifos_non_regular_locks_readonly_lockfile_and_dirfd_tmp_inspection() {
         .expect("root_symlink");
     symlink(&outside_fresh, root_symlink.as_path()).expect("symlink root_symlink");
     assert!(matches!(
-        inspect_tmp_tree(&root_symlink, fx.now_ns.as_i128()),
+        inspect_tmp_tree(&root_symlink, MtimeCutoff::AtMost(fx.now_ns.as_i128())),
         TreeFreshness::Unreadable(_)
     ));
 
@@ -1649,7 +1687,7 @@ fn fifos_non_regular_locks_readonly_lockfile_and_dirfd_tmp_inspection() {
     set_mtime_ns(stale_dir.as_path(), old_mtime_ns);
     let cutoff_ns = fx.now_ns.as_i128() - 24 * 3600 * NANOS_PER_SECOND;
     assert!(matches!(
-        inspect_tmp_tree(&stale_dir, cutoff_ns),
+        inspect_tmp_tree(&stale_dir, MtimeCutoff::AtMost(cutoff_ns)),
         TreeFreshness::Stale(_)
     ));
 }
@@ -1682,7 +1720,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     assert!(matches!(
         latest_artifact_mtime_ns(
             &deep_target,
-            cutoff_ns,
+            MtimeCutoff::AtMost(cutoff_ns),
             TARGET_MTIME_DEPTH_MAX,
             TARGET_SKIP_MTIME_CHILDREN,
         ),
@@ -1693,7 +1731,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         &ProjectScanConfig {
             now_ns: fx.now_ns,
             result_age: AgeDurationNs::DEFAULT_RESULT,
-            target_age: AgeDurationNs::DEFAULT_TARGET,
+            strategy: DEFAULT_AGE_STRATEGY,
         },
     );
     assert!(scan.target_candidates.is_empty());
@@ -1708,7 +1746,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     assert!(matches!(
         latest_artifact_mtime_ns(
             &link_target,
-            cutoff_ns,
+            MtimeCutoff::AtMost(cutoff_ns),
             TARGET_MTIME_DEPTH_MAX,
             TARGET_SKIP_MTIME_CHILDREN,
         ),
@@ -1727,22 +1765,20 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     fs::create_dir_all(&deep_chain).expect("mkdir over-deep chain");
     set_tree_mtime_ns(abort_target.as_path(), old_mtime_ns);
 
-    let cutoffs = UserCleanupCutoffs::new(
-        fx.now_ns,
-        AgeDurationNs::DEFAULT_RESULT,
-        AgeDurationNs::DEFAULT_TARGET,
-    );
+    let cutoffs = UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT);
     let scan_config = ProjectScanConfig {
         now_ns: fx.now_ns,
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     let aborted = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &scan_projects(&projects, &scan_config),
         &[],
         NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
     );
@@ -1773,9 +1809,11 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         .expect("trim over-deep chain");
     let swept = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &rescan,
         &[],
         NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
     );
@@ -1810,9 +1848,11 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     // A full run sweeps the old tombstone first, then renames and removes `target/`.
     let both = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &scan_projects(&projects, &scan_config),
         &[],
         NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
     );
@@ -1843,24 +1883,31 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         fx.now_ns,
         AgeDurationNs::DEFAULT_TMP,
         AgeDurationNs::DEFAULT_TMP,
+        false,
     );
     remove_stale_tmp_dirs(
         &tmp_dir,
+        tmp_dir.as_abs(),
         &[
             TmpCandidate {
                 path: gone_dir,
                 size_bytes: 4096,
+                mtime_latest_ns: old_mtime_ns,
                 kind: TmpDirKind::Nix,
             },
             TmpCandidate {
                 path: wrong_owner_dir.clone(),
                 size_bytes: 4096,
+                mtime_latest_ns: old_mtime_ns,
                 kind: TmpDirKind::Nix,
             },
         ],
+        DEFAULT_AGE_STRATEGY,
         CleanupMode::Apply,
         cutoffs,
+        fx.now_ns,
         Some(other_uid),
+        0,
         &mut tmp_stats,
     );
     assert!(
@@ -1882,14 +1929,12 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     };
     let user_stats = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &fake_scan,
         &[],
         NixGcAgeDays::DEFAULT,
-        UserCleanupCutoffs::new(
-            fx.now_ns,
-            AgeDurationNs::DEFAULT_RESULT,
-            AgeDurationNs::DEFAULT_TARGET,
-        ),
+        DEFAULT_AGE_STRATEGY,
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
     );
     assert!(user_stats.errors.is_empty());
@@ -1971,8 +2016,9 @@ fn oversized_lossy_utf8_subprocess_line_never_panics_and_worker_rejects_root_dro
             AbsPath::from_absolute(Path::new("/home/tester/Projects")).expect("valid path"),
         )
         .expect("safe projects dir"),
+        watch_path: AbsPath::from_absolute(Path::new("/home/tester/Projects")).expect("watch path"),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::DryRun,
         now_ns: TimestampNs::now(),
@@ -2271,8 +2317,9 @@ fn merged_worktree_cleaned_immediately_while_dirty_busy_and_default_preserved() 
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -2394,8 +2441,9 @@ fn node_modules_over_500k_entries_still_cleans_merged_worktree_target() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -2490,11 +2538,14 @@ fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
 
     let stats = clean_nix_tmp_dirs(
         &tmp_dir,
+        tmp_dir.as_abs(),
         AgeDurationNs::DEFAULT_TMP,
         AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        DEFAULT_AGE_STRATEGY,
         CleanupMode::Apply,
         fx.now_ns,
         None,
+        0,
     );
 
     assert!(
@@ -2541,31 +2592,10 @@ fn high_usage_idle_drop_and_partial_failure_exit_code() {
         explicit_48h
     );
 
-    // Partial candidate failure when space was freed exits 0; phase errors or zero freed exit 1.
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 4096, RunErrorSeverity::CandidateOnly),
-        0
-    );
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 0, RunErrorSeverity::CandidateOnly),
-        1
-    );
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 4096, RunErrorSeverity::PhaseFailure),
-        1
-    );
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::Apply, 0, RunErrorSeverity::None),
-        0
-    );
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::DryRun, 4096, RunErrorSeverity::CandidateOnly),
-        1
-    );
-    assert_eq!(
-        decide_run_exit_code(CleanupMode::DryRun, 0, RunErrorSeverity::None),
-        0
-    );
+    // Clean runs and partial failures exit 0 (failures are logged); only total failure exits 1.
+    assert_eq!(decide_run_exit_code(RunErrorSeverity::None), 0);
+    assert_eq!(decide_run_exit_code(RunErrorSeverity::PartialFailure), 0);
+    assert_eq!(decide_run_exit_code(RunErrorSeverity::TotalFailure), 1);
 }
 
 #[test]
@@ -2672,7 +2702,7 @@ fn git_clean_ignores_show_untracked_no_and_branch_tag_collision_and_head_toctou(
     let scan_config = ProjectScanConfig {
         now_ns: fx.now_ns,
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
     };
     let scan = scan_projects(&projects, &scan_config);
 
@@ -2702,16 +2732,14 @@ fn git_clean_ignores_show_untracked_no_and_branch_tag_collision_and_head_toctou(
     run_git(&wt_toctou, &["add", "new_feature.rs"]);
     run_git(&wt_toctou, &["commit", "-m", "new unmerged commit"]);
 
-    let cutoffs = UserCleanupCutoffs::new(
-        fx.now_ns,
-        AgeDurationNs::DEFAULT_RESULT,
-        AgeDurationNs::DEFAULT_TARGET,
-    );
+    let cutoffs = UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT);
     let stats = apply_user_cleanup(
         &projects,
+        projects.as_abs(),
         &scan,
         &[],
         NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
         cutoffs,
         Instant::now() + Duration::from_secs(60),
     );
@@ -2803,8 +2831,9 @@ fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
 
     let config = UserPhaseConfig {
         projects_dir: &projects,
+        watch_path: projects.as_abs(),
         result_age: AgeDurationNs::DEFAULT_RESULT,
-        target_age: AgeDurationNs::DEFAULT_TARGET,
+        strategy: DEFAULT_AGE_STRATEGY,
         nix_gc_age_days: NixGcAgeDays::DEFAULT,
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
@@ -2828,5 +2857,519 @@ fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
     assert!(
         inner_target.exists(),
         "unmerged nested git repo's backend/target/ must be preserved"
+    );
+}
+
+#[test]
+fn lune_flow_list_parser_distinguishes_running_from_paused_and_done_and_fails_closed() {
+    let sample = "\
+flows: default
+/home/lorenzo/Projects/misc/hohoyou/issue-125  default (unattended)  3/3 in line
+  waiting its turn to land: !50 lands first
+/home/lorenzo/Projects/misc/lune/issue-1252  default (unattended)  1/3 implement
+/home/lorenzo/Projects/misc/homelab/issue-642  default (unattended)  2/3 review
+/home/lorenzo/Projects/misc/garimpo/issue-74  default (unattended)  3/3 CI
+/home/lorenzo/Projects/misc/hohoyou/issue-6  default (unattended)  3/3 rebase
+/home/lorenzo/Projects/misc/elo/issue-181  default (unattended)  paused
+  you paused it at land; resume when ready
+/home/lorenzo/Projects/misc/cdk/ws-limits-core  review (unattended)  reviewed
+/home/lorenzo/Projects/misc/hohoyou/issue-67  default (unattended)  rebase failed
+  GraphQL rate limit exceeded
+/home/lorenzo/Projects/misc/hohoyou/fix-main-samples  default (unattended)  pull request closed
+/home/lorenzo/Projects/misc/other/future-stage  default (unattended)  brand new running state
+";
+
+    let active = parse_lune_flow_list(sample).expect("parse sample lune flow list");
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/hohoyou/issue-125"))
+            .map(String::as_str),
+        Some("3/3 in line")
+    );
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/lune/issue-1252"))
+            .map(String::as_str),
+        Some("1/3 implement")
+    );
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/homelab/issue-642"))
+            .map(String::as_str),
+        Some("2/3 review")
+    );
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/garimpo/issue-74"))
+            .map(String::as_str),
+        Some("3/3 CI")
+    );
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/hohoyou/issue-6"))
+            .map(String::as_str),
+        Some("3/3 rebase")
+    );
+    // Unrecognized future badge fails closed as active.
+    assert_eq!(
+        active
+            .get(Path::new("/home/lorenzo/Projects/misc/other/future-stage"))
+            .map(String::as_str),
+        Some("brand new running state")
+    );
+
+    // Paused, reviewed, failed, and closed flows must NOT block cleanup.
+    for inactive in [
+        "/home/lorenzo/Projects/misc/elo/issue-181",
+        "/home/lorenzo/Projects/misc/cdk/ws-limits-core",
+        "/home/lorenzo/Projects/misc/hohoyou/issue-67",
+        "/home/lorenzo/Projects/misc/hohoyou/fix-main-samples",
+    ] {
+        assert!(
+            !active.contains_key(Path::new(inactive)),
+            "inactive flow should not be marked active: {inactive}"
+        );
+    }
+
+    assert!(is_flow_badge_running("1/3 implement"));
+    assert!(is_flow_badge_running("3/3 CI"));
+    assert!(is_flow_badge_running("unknown future badge"));
+    assert!(!is_flow_badge_running("paused"));
+    assert!(!is_flow_badge_running("reviewed"));
+    assert!(!is_flow_badge_running("merged"));
+    assert!(!is_flow_badge_running("rebase failed"));
+
+    // Empty and "no active flows" succeed with an empty map.
+    assert!(
+        parse_lune_flow_list("flows: default\nno active flows\n")
+            .expect("empty list")
+            .is_empty()
+    );
+
+    // Malformed lines fail closed with Err.
+    assert!(parse_lune_flow_list("/home/lorenzo/repo  only-two-cols\n").is_err());
+    assert!(parse_lune_flow_list("relative/path  default (unattended)  1/3 implement\n").is_err());
+}
+
+#[test]
+fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_and_editors() {
+    let fx = TestFixture::new("pressure-lru");
+    let projects = fx.projects_dir();
+    let ten_mins_ago = fx.now_ns.as_i128() - 10 * 60 * NANOS_PER_SECOND;
+    let one_hour_ago = fx.now_ns.as_i128() - 3600 * NANOS_PER_SECOND;
+    let six_hours_ago = fx.now_ns.as_i128() - 6 * 3600 * NANOS_PER_SECOND;
+    let thirty_days_ago = fx.now_ns.as_i128() - 30 * 86_400 * NANOS_PER_SECOND;
+
+    let repo_dir = projects.as_path().join("misc").join("demo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join(".gitignore"), "target/\n").expect("write .gitignore");
+    fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n")
+        .expect("write Cargo.toml");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    let make_wt = |name: &str, branch: &str, payload_bytes: usize, mtime_ns: i128| {
+        let wt = projects.as_path().join("misc").join(name);
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                wt.to_str().expect("utf8"),
+                "main",
+            ],
+        );
+        // Make each branch unmerged so pressure LRU ranking is tested directly.
+        fs::write(wt.join("wip.txt"), format!("{branch}\n")).expect("write wip");
+        run_git(&wt, &["add", "wip.txt"]);
+        run_git(&wt, &["commit", "-m", branch]);
+        let target = populate_cargo_target(&wt, mtime_ns);
+        let blob = target.join("debug").join("blob.bin");
+        fs::write(&blob, vec![b'x'; payload_bytes]).expect("write blob");
+        set_tree_mtime_ns(&target, mtime_ns);
+        (wt, target)
+    };
+
+    // 1. Large + 6h idle: highest pressure score (size * idle_secs).
+    let (_wt_big_old, target_big_old) =
+        make_wt("wt-big-old", "feat-big-old", 512 * 1024, six_hours_ago);
+    // 2. Slightly larger + 1h idle: lower score than 6h-old big dir.
+    let (_wt_bigger_newer, target_bigger_newer) = make_wt(
+        "wt-bigger-newer",
+        "feat-bigger-newer",
+        640 * 1024,
+        one_hour_ago,
+    );
+    // 3. Fresh 10m-old build: STILL eligible under pressure (whatever its age!).
+    let (_wt_fresh, target_fresh) = make_wt("wt-fresh", "feat-fresh", 256 * 1024, ten_mins_ago);
+    // 4. Tiny 30-day-old target: included, ordered by size * idle_secs.
+    let (_wt_tiny_ancient, target_tiny_ancient) = make_wt(
+        "wt-tiny-ancient",
+        "feat-tiny-ancient",
+        4096,
+        thirty_days_ago,
+    );
+    // 5. Worktree with a running `lune` flow (even with no local process) => MUST skip.
+    let (wt_running_flow, target_running_flow) = make_wt(
+        "wt-running-flow",
+        "feat-running-flow",
+        1024 * 1024,
+        six_hours_ago,
+    );
+    // 6. Worktree with an open shell (`cwd` inside worktree) => MUST skip.
+    let (wt_open_shell, target_open_shell) = make_wt(
+        "wt-open-shell",
+        "feat-open-shell",
+        1024 * 1024,
+        six_hours_ago,
+    );
+
+    let _shell = ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .current_dir(&wt_open_shell)
+            .spawn()
+            .expect("spawn shell in worktree"),
+    );
+    let wt_open_shell_path = NonRootAbsPath::from_absolute(&wt_open_shell).expect("valid path");
+    let mut shell_observed = false;
+    for _ in 0..50 {
+        if sys::is_dir_busy(&wt_open_shell_path).unwrap_or(false) {
+            shell_observed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shell_observed, "child shell should mark wt-open-shell busy");
+
+    let mut active_map = std::collections::HashMap::new();
+    active_map.insert(wt_running_flow.clone(), "3/3 CI".to_string());
+    let active_flows = ActiveLuneFlows::Active(active_map);
+
+    let pressure_strategy = CleanupStrategy::Pressure {
+        target_free_bytes: 150 * 1024 * 1024 * 1024,
+        threshold: ThresholdPercent::DEFAULT,
+    };
+    let scan = scan_projects_with_flows(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            strategy: pressure_strategy,
+        },
+        &active_flows,
+    );
+
+    let candidate_paths: Vec<&Path> = scan
+        .target_candidates
+        .iter()
+        .map(|c| c.path.as_path())
+        .collect();
+    assert!(
+        !candidate_paths.contains(&target_running_flow.as_path()),
+        "running lune flow worktree must never be a candidate"
+    );
+    assert!(
+        !candidate_paths.contains(&target_open_shell.as_path()),
+        "worktree with open shell must never be a candidate"
+    );
+    assert!(
+        candidate_paths.contains(&target_fresh.as_path()),
+        "fresh 10m-old worktree must be eligible under pressure"
+    );
+    // `wt-big-old` (512 KiB * 6h) must rank ahead of `wt-bigger-newer` (640 KiB * 1h)
+    // and ahead of `wt-fresh` (256 KiB * 10m).
+    let pos_big_old = candidate_paths
+        .iter()
+        .position(|p| *p == target_big_old.as_path())
+        .expect("target_big_old present");
+    let pos_bigger_newer = candidate_paths
+        .iter()
+        .position(|p| *p == target_bigger_newer.as_path())
+        .expect("target_bigger_newer present");
+    let pos_fresh = candidate_paths
+        .iter()
+        .position(|p| *p == target_fresh.as_path())
+        .expect("target_fresh present");
+    assert!(
+        pos_big_old < pos_bigger_newer,
+        "large 6h-old target should rank ahead of slightly larger 1h-old target: {candidate_paths:?}"
+    );
+    assert!(
+        pos_bigger_newer < pos_fresh,
+        "1h-old target should rank ahead of 10m-old smaller target: {candidate_paths:?}"
+    );
+    assert!(
+        candidate_paths.contains(&target_tiny_ancient.as_path()),
+        "ancient target should also be included"
+    );
+    assert_eq!(scan.targets_skipped_active_count, 2);
+
+    // Fail-closed: if `lune flow list` probe failed, all worktree targets must be skipped.
+    let failed_scan = scan_projects_with_flows(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            strategy: pressure_strategy,
+        },
+        &ActiveLuneFlows::ProbeFailed("luned socket timeout".to_string()),
+    );
+    assert!(
+        failed_scan.target_candidates.is_empty(),
+        "failed lune flow probe must fail closed and skip all worktree targets"
+    );
+}
+
+#[test]
+fn free_space_target_gib_and_simulation_trigger_and_stop_precisely() {
+    let gib = 1024 * 1024 * 1024_u64;
+    let target_150 = TargetFreeGib::try_from_i64(150).expect("150 GiB");
+
+    // 2 TiB disk with 120 GiB free (94% free? No: 1880 used / 2000 usable = 94%, or 1000 used + 120 free = 90%).
+    // Test a 2 TiB disk at 10% used? Wait: 1900 used + 100 avail = 95% used.
+    // Test a 2 TiB disk with 1800 GiB used + 140 GiB free: 93% used, < 150 GiB target -> pressure.
+    // Test a 2 TiB disk with 1400 GiB used + 140 GiB free -> 140 GiB < 150 GiB target even if threshold=95!
+    let high_thresh = ThresholdPercent::try_from_i64(95).expect("95%");
+    let under_gib_floor = DiskUsage {
+        path: AbsPath::root(),
+        device_id: 1,
+        used_bytes: 1400 * gib,
+        available_bytes: 140 * gib,
+        used_percent: DiskPercent::try_new(91).expect("91%"),
+    };
+    let computed_target = compute_target_free_bytes(&under_gib_floor, high_thresh, target_150);
+    assert_eq!(computed_target, 150 * gib);
+    assert!(!is_free_space_target_met(
+        &under_gib_floor,
+        high_thresh,
+        computed_target
+    ));
+    assert!(matches!(
+        decide_trigger(&under_gib_floor, high_thresh, target_150, false),
+        TriggerDecision::RunPressure {
+            target_free_bytes,
+            ..
+        } if target_free_bytes == 150 * gib
+    ));
+
+    // After freeing 12 GiB -> 152 GiB free >= 150 GiB and 91% -> 91% < 95% -> target met!
+    let after_free = under_gib_floor.simulate_freed(12 * gib);
+    assert_eq!(after_free.available_bytes, 152 * gib);
+    assert!(is_free_space_target_met(
+        &after_free,
+        high_thresh,
+        computed_target
+    ));
+
+    // Pressure-mode `/tmp/*mutants*` removes recent non-busy mutants dir while keeping recent nix-shell.*.
+    let fx = TestFixture::new("pressure-tmp-mutants");
+    let tmp_dir = fx
+        .root
+        .join_relative(Path::new("fake-tmp"))
+        .expect("fake-tmp");
+    fs::create_dir_all(tmp_dir.as_path()).expect("mkdir fake-tmp");
+    let ten_mins_ago = fx.now_ns.as_i128() - 10 * 60 * NANOS_PER_SECOND;
+
+    let fresh_mutants = tmp_dir.as_path().join("cargo-mutants-recent");
+    fs::create_dir_all(&fresh_mutants).expect("mkdir fresh_mutants");
+    set_mtime_ns(&fresh_mutants, ten_mins_ago);
+
+    let fresh_nix = tmp_dir.as_path().join("nix-shell.recent");
+    fs::create_dir_all(&fresh_nix).expect("mkdir fresh_nix");
+    set_mtime_ns(&fresh_nix, ten_mins_ago);
+
+    let pressure_strategy = CleanupStrategy::Pressure {
+        target_free_bytes: u64::MAX,
+        threshold: ThresholdPercent::DEFAULT,
+    };
+    let stats = clean_nix_tmp_dirs(
+        &tmp_dir,
+        tmp_dir.as_abs(),
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        pressure_strategy,
+        CleanupMode::Apply,
+        fx.now_ns,
+        None,
+        0,
+    );
+    assert!(
+        !fresh_mutants.exists(),
+        "pressure mode cleans non-busy mutants dirs regardless of age"
+    );
+    assert!(
+        fresh_nix.exists(),
+        "recent nix-shell.* must still respect tmp_age"
+    );
+    assert_eq!(stats.dirs_removed.count(), 1);
+    assert_eq!(stats.dirs_skipped_recent_count, 1);
+}
+
+#[test]
+fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
+    let fx = TestFixture::new("review-regressions");
+
+    // 1. `parse_lune_flow_list` at `LUNE_FLOWS_MAX - 1` plus a symlinked worktree
+    //    (which needs 2 entries: raw + canonical) must return `Err` rather than panicking.
+    let real_wt = fx.root.as_path().join("real-wt");
+    let link_wt = fx.root.as_path().join("link-wt");
+    fs::create_dir_all(&real_wt).expect("mkdir real-wt");
+    symlink(&real_wt, &link_wt).expect("symlink link-wt");
+
+    let mut raw_list = String::from("flows: default\n");
+    for i in 0..(LUNE_FLOWS_MAX - 1) {
+        raw_list.push_str(&format!(
+            "/nonexistent/flow-{i}  default (unattended)  1/3 implement\n"
+        ));
+    }
+    raw_list.push_str(&format!(
+        "{}  default (unattended)  2/3 review\n",
+        link_wt.display()
+    ));
+    let overflow_err = parse_lune_flow_list(&raw_list)
+        .expect_err("symlinked flow pushing active map above LUNE_FLOWS_MAX must fail closed");
+    assert!(overflow_err.contains("active flows limit"));
+
+    // 2. `LuneProtection` fails closed on non-worktree projects when probe failed,
+    //    and protects a subdirectory `lune` flow (e.g. `app/backend` protecting `app/backend/target`).
+    let projects = fx.projects_dir();
+    let app_dir = projects.as_path().join("plain-app");
+    let backend_dir = app_dir.join("backend");
+    let backend_target = backend_dir.join("target");
+    fs::create_dir_all(backend_target.join("debug")).expect("mkdir backend target");
+    fs::write(backend_dir.join("Cargo.toml"), "[package]\nname = \"b\"\n").expect("Cargo.toml");
+    fs::write(
+        backend_target.join("CACHEDIR.TAG"),
+        CACHEDIR_TAG_SIGNATURE_BYTES,
+    )
+    .expect("CACHEDIR.TAG");
+    let old_mtime_ns = fx.now_ns.as_i128() - 72 * 3600 * NANOS_PER_SECOND;
+    set_tree_mtime_ns(&backend_target, old_mtime_ns);
+
+    let failed_probe_scan = scan_projects_with_flows(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            strategy: DEFAULT_AGE_STRATEGY,
+        },
+        &ActiveLuneFlows::ProbeFailed("luned unreachable".to_string()),
+    );
+    assert!(
+        failed_probe_scan.target_candidates.is_empty(),
+        "ProbeFailed must fail closed on non-worktree projects as well"
+    );
+    assert_eq!(failed_probe_scan.targets_skipped_active_count, 1);
+
+    let sub_flow_list = format!(
+        "flows: default\n{}  default (unattended)  1/3 implement\n",
+        backend_dir.display()
+    );
+    let sub_flows = ActiveLuneFlows::Active(
+        parse_lune_flow_list(&sub_flow_list).expect("parse subdir flow list"),
+    );
+    let app_non_root = NonRootAbsPath::from_absolute(&app_dir).expect("app_dir");
+    let target_non_root = NonRootAbsPath::from_absolute(&backend_target).expect("backend_target");
+    assert_eq!(
+        sub_flows.protection_for(&app_non_root, None, Some(&target_non_root), None),
+        LuneProtection::ActiveFlow("1/3 implement"),
+    );
+    let sub_flow_scan = scan_projects_with_flows(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            strategy: DEFAULT_AGE_STRATEGY,
+        },
+        &sub_flows,
+    );
+    assert!(
+        sub_flow_scan.target_candidates.is_empty(),
+        "flow rooted in backend/ must protect backend/target"
+    );
+    assert_eq!(sub_flow_scan.targets_skipped_active_count, 1);
+
+    // 3. `DiskUsage::simulate_freed` preserves usable capacity even if `freed_bytes > used_bytes`.
+    let usage = DiskUsage {
+        path: AbsPath::root(),
+        device_id: 1,
+        used_bytes: 100,
+        available_bytes: 50,
+        used_percent: DiskPercent::try_new(67).expect("67%"),
+    };
+    let simulated = usage.simulate_freed(500);
+    assert_eq!(simulated.used_bytes, 0);
+    assert_eq!(simulated.available_bytes, 150);
+    assert_eq!(simulated.usable_bytes(), usage.usable_bytes());
+    assert_eq!(simulated.used_percent.get(), 0);
+
+    // 4. Dry-run Phase 2a stops immediately when Phase 1's `prior_simulated_freed_bytes`
+    //    already satisfies the pressure target.
+    let tmp_dir = fx
+        .root
+        .join_relative(Path::new("dry-tmp-prior"))
+        .expect("dry-tmp-prior");
+    let stale_mutants = tmp_dir.as_path().join("cargo-mutants-prior");
+    fs::create_dir_all(&stale_mutants).expect("mkdir stale_mutants");
+    set_mtime_ns(&stale_mutants, old_mtime_ns);
+    let current_fs = crate::scan::stat_filesystem(tmp_dir.as_abs()).expect("stat tmp_dir");
+    let target_above_now = current_fs
+        .available_bytes
+        .saturating_add(1024 * 1024)
+        .min(current_fs.usable_bytes());
+    let prior_enough = current_fs.used_bytes;
+    let dry_tmp_stats = clean_nix_tmp_dirs(
+        &tmp_dir,
+        tmp_dir.as_abs(),
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        CleanupStrategy::Pressure {
+            target_free_bytes: target_above_now,
+            threshold: ThresholdPercent::try_from_i64(100).expect("100%"),
+        },
+        CleanupMode::DryRun,
+        fx.now_ns,
+        None,
+        prior_enough,
+    );
+    assert_eq!(
+        dry_tmp_stats.dirs_removed,
+        RemovedBatch::None,
+        "dry-run Phase 2a must account for prior_simulated_freed_bytes from Phase 1"
+    );
+
+    // 5. Exhausted deadline stops `apply_user_cleanup` before deleting candidates.
+    let clean_scan = scan_projects_with_flows(
+        &projects,
+        &ProjectScanConfig {
+            now_ns: fx.now_ns,
+            result_age: AgeDurationNs::DEFAULT_RESULT,
+            strategy: DEFAULT_AGE_STRATEGY,
+        },
+        &ActiveLuneFlows::NoDaemon,
+    );
+    assert_eq!(clean_scan.target_candidates.len(), 1);
+    let expired_deadline = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let expired_stats = apply_user_cleanup(
+        &projects,
+        projects.as_abs(),
+        &clean_scan,
+        &[],
+        NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
+        expired_deadline,
+    );
+    assert!(expired_stats.has_phase_error);
+    assert_eq!(expired_stats.targets_removed, RemovedBatch::None);
+    assert!(
+        backend_target.exists(),
+        "expired deadline must stop before deleting target/"
     );
 }

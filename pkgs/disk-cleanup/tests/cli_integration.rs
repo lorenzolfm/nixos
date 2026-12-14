@@ -360,3 +360,141 @@ fn cli_exits_zero_when_space_freed_and_only_some_candidates_fail() {
         "candidate failure must still be logged; stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
+    let bin = env!("CARGO_BIN_EXE_disk-cleanup");
+    let fx = TempDir::new("e2e-pressure-lune");
+    let projects = fx.path.join("Projects");
+    let fake_tmp = fx.path.join("fake-tmp");
+    let fake_bin = fx.path.join("bin");
+    let lock_file = fx.path.join("disk-cleanup.lock");
+    fs::create_dir_all(&projects).expect("mkdir projects");
+    fs::create_dir_all(&fake_tmp).expect("mkdir fake_tmp");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake_bin");
+
+    let now = now_epoch_secs();
+    let fresh_mtime = now - 600; // 10 minutes old (would be skipped by 24h age rule)
+
+    let make_fresh_project = |name: &str| {
+        let dir = projects.join(name);
+        let target = dir.join("target");
+        fs::create_dir_all(target.join("debug")).expect("mkdir target");
+        fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\n").expect("Cargo.toml");
+        fs::write(target.join("CACHEDIR.TAG"), CACHEDIR_TAG).expect("CACHEDIR.TAG");
+        let art = target.join("debug").join("bin");
+        fs::write(&art, vec![b'z'; 16_384]).expect("write art");
+        set_mtime_secs(&art, fresh_mtime);
+        set_mtime_secs(&target.join("debug"), fresh_mtime);
+        set_mtime_secs(&target.join("CACHEDIR.TAG"), fresh_mtime);
+        set_mtime_secs(&target, fresh_mtime);
+        (dir, target)
+    };
+
+    let (running_dir, running_target) = make_fresh_project("wt-running");
+    let (paused_dir, paused_target) = make_fresh_project("wt-paused");
+
+    // Fake `lune` reporting `wt-running` as actively implementing and `wt-paused` as paused.
+    write_executable(
+        &fake_bin.join("lune"),
+        &format!(
+            "#!/bin/sh\n\
+             echo 'flows: default'\n\
+             echo '{}  default (unattended)  1/3 implement'\n\
+             echo '{}  default (unattended)  paused'\n\
+             echo '  you paused it at land; resume when ready'\n",
+            running_dir.display(),
+            paused_dir.display(),
+        ),
+    );
+    write_executable(&fake_bin.join("nix-env"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &fake_bin.join("nix-collect-garbage"),
+        "#!/bin/sh\necho '0 store paths deleted, 0.00 MiB freed'\n",
+    );
+
+    let output = Command::new(bin)
+        .args([
+            "--target-free-gib",
+            "1000000",
+            "--no-notify",
+            "--projects-dir",
+            projects.to_str().expect("utf-8"),
+            "--tmp-dir",
+            fake_tmp.to_str().expect("utf-8"),
+            "--lock-file",
+            lock_file.to_str().expect("utf-8"),
+        ])
+        .env("PATH", &fake_bin)
+        .env("JOURNAL_STREAM", "1")
+        .output()
+        .expect("run disk-cleanup");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit 0, stderr:\n{stderr}"
+    );
+    assert!(
+        running_target.exists(),
+        "running lune flow worktree target/ must be preserved; stderr:\n{stderr}"
+    );
+    assert!(
+        !paused_target.exists(),
+        "paused worktree fresh target/ should be deleted under pressure; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("skipped Rust target/ (running lune flow: 1/3 implement)"),
+        "stderr must explain why running flow was skipped:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("removed Rust target/:") && stderr.contains("pressure"),
+        "stderr must report what was freed and from where:\n{stderr}"
+    );
+}
+
+#[test]
+fn cli_exits_zero_on_partial_phase_failure_and_logs_what_failed() {
+    let bin = env!("CARGO_BIN_EXE_disk-cleanup");
+    let fx = TempDir::new("e2e-partial-phase-fail");
+    let projects = fx.path.join("Projects");
+    let fake_tmp = fx.path.join("fake-tmp");
+    let fake_bin = fx.path.join("bin");
+    let lock_file = fx.path.join("disk-cleanup.lock");
+    fs::create_dir_all(&projects).expect("mkdir projects");
+    fs::create_dir_all(&fake_tmp).expect("mkdir fake_tmp");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake_bin");
+
+    write_executable(&fake_bin.join("nix-env"), "#!/bin/sh\nexit 0\n");
+    write_executable(
+        &fake_bin.join("nix-collect-garbage"),
+        "#!/bin/sh\necho 'store database temporarily locked' >&2\nexit 1\n",
+    );
+
+    let output = Command::new(bin)
+        .args([
+            "--force",
+            "--no-notify",
+            "--projects-dir",
+            projects.to_str().expect("utf-8"),
+            "--tmp-dir",
+            fake_tmp.to_str().expect("utf-8"),
+            "--lock-file",
+            lock_file.to_str().expect("utf-8"),
+        ])
+        .env("PATH", &fake_bin)
+        .env("JOURNAL_STREAM", "1")
+        .output()
+        .expect("run disk-cleanup");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected exit 0 on partial phase failure, stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("error: nix-collect-garbage:")
+            && stderr.contains("store database temporarily locked"),
+        "expected logged nix-collect-garbage failure in stderr:\n{stderr}"
+    );
+}

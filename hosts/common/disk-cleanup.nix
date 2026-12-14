@@ -5,11 +5,13 @@
 {
   config,
   pkgs,
+  lune,
   ...
 }: {
   environment.systemPackages = [
     (pkgs.callPackage ../../pkgs/disk-cleanup {
       nix = config.nix.package;
+      lunePackage = lune.packages.${pkgs.stdenv.hostPlatform.system}.luned;
     })
   ];
 }

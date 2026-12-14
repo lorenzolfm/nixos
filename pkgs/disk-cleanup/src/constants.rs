@@ -96,7 +96,7 @@ pub const PROC_FDS_PER_PID_MAX: usize = 16_384;
 pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
 
 // Wall-clock deadlines (seconds). TOTAL_RUN_TIMEOUT_SECONDS fits inside
-// Linux's 1h systemd TimeoutStartSec; overlapping 15-minute runs contend on
+// Linux's 1h systemd TimeoutStartSec; overlapping 5-minute runs contend on
 // the advisory lock and exit quietly.
 pub const TOTAL_RUN_TIMEOUT_SECONDS: u64 = 3300;
 pub const USER_PHASE_TIMEOUT_SECONDS: u64 = 1800;
@@ -104,7 +104,11 @@ pub const NIX_ENV_TIMEOUT_SECONDS: u64 = 600;
 pub const NIX_GC_TIMEOUT_SECONDS: u64 = 3000;
 pub const NOTIFY_TIMEOUT_SECONDS: u64 = 15;
 pub const GIT_COMMAND_TIMEOUT_SECONDS: u64 = 10;
+pub const LUNE_COMMAND_TIMEOUT_SECONDS: u64 = 10;
 pub const LSOF_TIMEOUT_SECONDS: u64 = 15;
+pub const LUNE_FLOWS_MAX: usize = 4096;
+pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+pub const TARGET_FREE_GIB_MAX: u64 = 1_048_576; // 1 PiB
 
 pub const FORBIDDEN_DELETE_PATHS: &[&str] = &[
     "/",
@@ -150,6 +154,11 @@ const _: () = assert!(GIT_REPOS_MAX > 0);
 const _: () = assert!(GIT_WORKTREES_PER_REPO_MAX > 0);
 const _: () = assert!(GIT_BRANCHES_PER_REPO_MAX > 0);
 const _: () = assert!(GIT_COMMAND_TIMEOUT_SECONDS > 0);
+const _: () = assert!(LUNE_COMMAND_TIMEOUT_SECONDS > 0);
+const _: () = assert!(LUNE_FLOWS_MAX > 0);
+const _: () = assert!(BYTES_PER_GIB == 1_073_741_824);
+const _: () = assert!(TARGET_FREE_GIB_MAX > 0);
+const _: () = assert!(TARGET_FREE_GIB_MAX.checked_mul(BYTES_PER_GIB).is_some());
 const _: () = assert!(PROC_PIDS_MAX > 0);
 const _: () = assert!(PROC_FDS_PER_PID_MAX > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS > 0);

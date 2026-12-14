@@ -5,18 +5,20 @@
   makeWrapper,
   git,
   nix,
+  lunePackage ? null,
   libnotify,
   terminal-notifier,
 }:
-# Threshold-triggered cleanup for safe Nix and Rust artifacts. Packaged with
-# its own runtime PATH (git + host nix + platform notifier) so systemd timers,
-# launchd daemons and interactive shells invoke the exact same binary.
+# Pressure-driven cleanup for safe Nix and Rust artifacts. Packaged with its own
+# runtime PATH (git + host nix + optional lune + platform notifier) so systemd
+# timers, launchd daemons and interactive shells invoke the exact same binary.
 let
   runtimeBinPaths =
     [
       git
       nix
     ]
+    ++ lib.optional (lunePackage != null) lunePackage
     ++ lib.optional stdenv.hostPlatform.isLinux libnotify
     ++ lib.optional stdenv.hostPlatform.isDarwin terminal-notifier;
 in

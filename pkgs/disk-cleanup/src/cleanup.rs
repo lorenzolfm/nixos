@@ -2,6 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
@@ -14,23 +15,25 @@ use crate::constants::{
 };
 use crate::git;
 use crate::ipc::{self, UserPhaseStats};
+use crate::lune::{self, LuneProtection};
 use crate::process::{
     self, CommandOptions, CommandOutcome, PrivilegeDrop, ProcessExit, StderrConfig, StdoutCapture,
     StdoutConfig,
 };
 use crate::scan::{
     BuildArtifactKind, CleanupReason, DiskUsage, ProjectScanConfig, ProjectScanResult,
-    TmpCandidate, TmpDirKind, TreeFreshness, inspect_open_tmp_tree, is_cargo_target_dir,
-    is_frontend_cache_dir, is_target_tombstone, latest_artifact_mtime_ns, parse_nix_tmp_pid,
-    probe_cargo_target_locks, scan_projects, scan_stale_nix_tmp_dirs, user_nix_profiles,
+    TmpCandidate, TmpDirKind, TreeFreshness, compute_target_free_bytes, inspect_open_tmp_tree,
+    is_cargo_target_dir, is_free_space_target_met, is_frontend_cache_dir, is_target_tombstone,
+    latest_artifact_mtime_ns, parse_nix_tmp_pid, probe_cargo_target_locks, scan_projects,
+    scan_stale_nix_tmp_dirs, stat_filesystem, user_nix_profiles,
 };
 use crate::sys::{
     self, CargoTargetLocks, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
 };
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, DiskPercent, NixGcAgeDays, NonRootAbsPath,
-    RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy, ThresholdPercent,
-    TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent, MtimeCutoff,
+    NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity, SafeProjectsDir, TargetAgePolicy,
+    TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
 };
 
 /// `2^64` in `f64` (exact); any non-negative `f64` strictly below this fits in `u64`.
@@ -97,28 +100,32 @@ pub struct TmpCleanupStats {
 #[derive(Debug, Clone)]
 pub struct UserPhaseConfig<'a> {
     pub projects_dir: &'a SafeProjectsDir,
+    pub watch_path: &'a AbsPath,
     pub result_age: AgeDurationNs,
-    pub target_age: AgeDurationNs,
+    pub strategy: CleanupStrategy,
     pub nix_gc_age_days: NixGcAgeDays,
     pub mode: CleanupMode,
     pub now_ns: TimestampNs,
     pub deadline: Instant,
 }
 
-/// Verified pre-delete cutoffs guaranteed to satisfy `cutoff <= now_ns`.
+/// Verified pre-delete cutoff for stale Nix `result*` symlinks (`result_mtime_max_ns <= now_ns`).
+///
+/// Build artifact idle cutoffs travel inside `CleanupReason::Idle`, so pressure mode
+/// never leaves an unused `Option` field or `unreachable!()` branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UserCleanupCutoffs {
     now_ns: TimestampNs,
     result_mtime_max_ns: i128,
-    target_mtime_max_ns: i128,
 }
 
 impl UserCleanupCutoffs {
-    pub fn new(now_ns: TimestampNs, result_age: AgeDurationNs, target_age: AgeDurationNs) -> Self {
+    pub fn new(now_ns: TimestampNs, result_age: AgeDurationNs) -> Self {
+        let result_mtime_max_ns = result_age.cutoff_before(now_ns);
+        assert!(result_mtime_max_ns <= now_ns.as_i128());
         Self {
             now_ns,
-            result_mtime_max_ns: result_age.cutoff_before(now_ns),
-            target_mtime_max_ns: target_age.cutoff_before(now_ns),
+            result_mtime_max_ns,
         }
     }
 
@@ -129,17 +136,13 @@ impl UserCleanupCutoffs {
     pub const fn result_mtime_max_ns(self) -> i128 {
         self.result_mtime_max_ns
     }
-
-    pub const fn target_mtime_max_ns(self) -> i128 {
-        self.target_mtime_max_ns
-    }
 }
 
 /// Verified pre-delete cutoffs for `/tmp/nix-*` and `/tmp/*mutants*` cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TmpCleanupCutoffs {
-    nix_mtime_max_ns: i128,
-    mutants_mtime_max_ns: i128,
+    nix_cutoff: MtimeCutoff,
+    mutants_cutoff: MtimeCutoff,
 }
 
 impl TmpCleanupCutoffs {
@@ -147,25 +150,69 @@ impl TmpCleanupCutoffs {
         now_ns: TimestampNs,
         tmp_age: AgeDurationNs,
         mutants_tmp_age: AgeDurationNs,
+        pressure_mode: bool,
     ) -> Self {
+        let nix_max_ns = tmp_age.cutoff_before(now_ns);
+        assert!(nix_max_ns <= now_ns.as_i128());
+        let mutants_cutoff = if pressure_mode {
+            MtimeCutoff::Unbounded
+        } else {
+            let mutants_max_ns = mutants_tmp_age.cutoff_before(now_ns);
+            assert!(mutants_max_ns <= now_ns.as_i128());
+            MtimeCutoff::AtMost(mutants_max_ns)
+        };
         Self {
-            nix_mtime_max_ns: tmp_age.cutoff_before(now_ns),
-            mutants_mtime_max_ns: mutants_tmp_age.cutoff_before(now_ns),
+            nix_cutoff: MtimeCutoff::AtMost(nix_max_ns),
+            mutants_cutoff,
         }
     }
 
-    pub const fn cutoff_for(self, kind: TmpDirKind) -> i128 {
+    pub const fn cutoff_for(self, kind: TmpDirKind) -> MtimeCutoff {
         match kind {
-            TmpDirKind::Nix => self.nix_mtime_max_ns,
-            TmpDirKind::Mutants => self.mutants_mtime_max_ns,
+            TmpDirKind::Nix => self.nix_cutoff,
+            TmpDirKind::Mutants => self.mutants_cutoff,
         }
     }
 }
 
+fn stat_watch_path_once(watch_path: &AbsPath, warned: &mut bool) -> Option<DiskUsage> {
+    match stat_filesystem(watch_path) {
+        Ok(usage) => Some(usage),
+        Err(err) => {
+            if !*warned {
+                *warned = true;
+                log(&format!(
+                    "warning: statvfs failed for {}: {err}",
+                    watch_path.display()
+                ));
+            }
+            None
+        }
+    }
+}
+
+fn current_watch_usage(
+    watch_path: &AbsPath,
+    baseline_usage: Option<&DiskUsage>,
+    tracked_freed_bytes: u64,
+    stat_warned: &mut bool,
+) -> Option<DiskUsage> {
+    stat_watch_path_once(watch_path, stat_warned)
+        .or_else(|| baseline_usage.map(|base| base.simulate_freed(tracked_freed_bytes)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerDecision {
-    SkipBelowThreshold,
-    Run { trigger_description: String },
+    SkipAboveTarget {
+        target_free_bytes: u64,
+    },
+    RunPressure {
+        target_free_bytes: u64,
+        trigger_description: String,
+    },
+    RunForced {
+        trigger_description: String,
+    },
 }
 
 /// Validated non-empty notification payload produced only by `build_notification`.
@@ -268,30 +315,54 @@ pub fn log(message: &str) {
     }
 }
 
-/// Decide whether disk usage triggers cleanup or should exit quietly.
+/// Decide whether free space is below target (pressure mode), forced while healthy,
+/// or above target (exit quietly).
 pub fn decide_trigger(
     before: &DiskUsage,
     threshold: ThresholdPercent,
+    target_free_gib: TargetFreeGib,
     force: bool,
 ) -> TriggerDecision {
-    if before.used_percent.is_below(threshold) {
-        if force {
-            TriggerDecision::Run {
-                trigger_description: format!("forced at {}%", before.used_percent),
-            }
+    let target_free_bytes = compute_target_free_bytes(before, threshold, target_free_gib);
+    if !is_free_space_target_met(before, threshold, target_free_bytes) {
+        let trigger_description = if before.available_bytes < target_free_bytes {
+            format!(
+                "pressure: {} free < {} target ({}% used, threshold {}%)",
+                format_bytes(before.available_bytes),
+                format_bytes(target_free_bytes),
+                before.used_percent,
+                threshold,
+            )
         } else {
-            TriggerDecision::SkipBelowThreshold
+            format!(
+                "pressure: {}% used >= {}% threshold ({} free, target {})",
+                before.used_percent,
+                threshold,
+                format_bytes(before.available_bytes),
+                format_bytes(target_free_bytes),
+            )
+        };
+        TriggerDecision::RunPressure {
+            target_free_bytes,
+            trigger_description,
+        }
+    } else if force {
+        TriggerDecision::RunForced {
+            trigger_description: format!(
+                "forced at {}% ({} free >= {} target)",
+                before.used_percent,
+                format_bytes(before.available_bytes),
+                format_bytes(target_free_bytes),
+            ),
         }
     } else {
-        TriggerDecision::Run {
-            trigger_description: format!("triggered at {}% >= {threshold}%", before.used_percent),
-        }
+        TriggerDecision::SkipAboveTarget { target_free_bytes }
     }
 }
 
-/// Resolve the effective idle duration for non-merged worktrees/projects:
-/// default 24h, dropping to 2h when disk usage is above 90% (unless the caller
-/// explicitly overrode `--target-age-hours`).
+/// Resolve the effective idle duration for non-merged worktrees/projects on `--force`
+/// runs when free space already meets the target: default 24h, dropping to 2h above
+/// 90% usage (unless the caller explicitly overrode `--target-age-hours`).
 pub const fn effective_target_age(
     policy: TargetAgePolicy,
     used_percent: DiskPercent,
@@ -308,21 +379,12 @@ pub const fn effective_target_age(
     }
 }
 
-/// Compute the process exit code: exit 0 when the run freed space and only
-/// individual candidates failed; exit 1 on phase-level failures or when no
-/// space was freed despite candidate errors.
-pub const fn decide_run_exit_code(
-    mode: CleanupMode,
-    freed_bytes: u64,
-    error_severity: RunErrorSeverity,
-) -> i32 {
+/// Compute the process exit code: exit 0 on clean runs and partial failures
+/// (all errors are logged), and exit 1 only on total phase failure.
+pub const fn decide_run_exit_code(error_severity: RunErrorSeverity) -> i32 {
     match error_severity {
-        RunErrorSeverity::None => 0,
-        RunErrorSeverity::PhaseFailure => 1,
-        RunErrorSeverity::CandidateOnly => match mode {
-            CleanupMode::Apply if freed_bytes > 0 => 0,
-            CleanupMode::Apply | CleanupMode::DryRun => 1,
-        },
+        RunErrorSeverity::None | RunErrorSeverity::PartialFailure => 0,
+        RunErrorSeverity::TotalFailure => 1,
     }
 }
 
@@ -394,15 +456,30 @@ pub fn run_user_phase(
         OsString::from(target.name.as_str()),
         OsString::from("--projects-dir"),
         config.projects_dir.as_os_str().to_os_string(),
+        OsString::from("--_watch-path"),
+        config.watch_path.as_os_str().to_os_string(),
         OsString::from("--_result-age-ns"),
         OsString::from(format!("{}", config.result_age.as_ns())),
-        OsString::from("--_target-age-ns"),
-        OsString::from(format!("{}", config.target_age.as_ns())),
         OsString::from("--nix-gc-age-days"),
         OsString::from(format!("{}", config.nix_gc_age_days)),
         OsString::from("--_now-ns"),
         OsString::from(format!("{}", config.now_ns)),
     ];
+    match config.strategy {
+        CleanupStrategy::Pressure {
+            target_free_bytes,
+            threshold,
+        } => {
+            args.push(OsString::from("--_target-free-bytes"));
+            args.push(OsString::from(format!("{target_free_bytes}")));
+            args.push(OsString::from("--_pressure-threshold"));
+            args.push(OsString::from(format!("{threshold}")));
+        }
+        CleanupStrategy::AgeBased { target_age } => {
+            args.push(OsString::from("--_target-age-ns"));
+            args.push(OsString::from(format!("{}", target_age.as_ns())));
+        }
+    }
     if config.mode.is_dry_run() {
         args.push(OsString::from("--dry-run"));
     }
@@ -422,6 +499,16 @@ pub fn run_user_phase(
             OsString::from(target.name.as_str()),
         ),
     ];
+    #[cfg(target_os = "linux")]
+    {
+        let runtime_dir = format!("/run/user/{}", target.uid);
+        if std::path::Path::new(&runtime_dir).is_dir() {
+            env_pairs.push((
+                OsString::from("XDG_RUNTIME_DIR"),
+                OsString::from(runtime_dir),
+            ));
+        }
+    }
     for key in [
         "NIX_REMOTE",
         "NIX_CONF_DIR",
@@ -519,23 +606,29 @@ pub fn run_user_phase_in_process(
     let scan_config = ProjectScanConfig {
         now_ns: config.now_ns,
         result_age: config.result_age,
-        target_age: config.target_age,
+        strategy: config.strategy,
     };
     let scan = scan_projects(config.projects_dir, &scan_config);
     let profiles = user_nix_profiles(user_name, user_home);
 
     match config.mode {
-        CleanupMode::DryRun => {
-            log_user_dry_run(&scan, &profiles, config.nix_gc_age_days, config.now_ns)
-        }
+        CleanupMode::DryRun => log_user_dry_run(
+            config.watch_path,
+            &scan,
+            &profiles,
+            config.nix_gc_age_days,
+            config.strategy,
+            config.now_ns,
+        ),
         CleanupMode::Apply => {
-            let cutoffs =
-                UserCleanupCutoffs::new(config.now_ns, config.result_age, config.target_age);
+            let cutoffs = UserCleanupCutoffs::new(config.now_ns, config.result_age);
             apply_user_cleanup(
                 config.projects_dir,
+                config.watch_path,
                 &scan,
                 &profiles,
                 config.nix_gc_age_days,
+                config.strategy,
                 cutoffs,
                 config.deadline,
             )
@@ -545,9 +638,11 @@ pub fn run_user_phase_in_process(
 
 /// Report what Phase 1 would remove without mutating the filesystem.
 pub fn log_user_dry_run(
+    watch_path: &AbsPath,
     scan: &ProjectScanResult,
     profiles: &[NonRootAbsPath],
     nix_gc_age_days: NixGcAgeDays,
+    strategy: CleanupStrategy,
     now_ns: TimestampNs,
 ) -> UserPhaseStats {
     assert!(scan.stale_results.len() <= CANDIDATES_MAX);
@@ -560,6 +655,14 @@ pub fn log_user_dry_run(
     stats.targets_skipped_recent_count = scan.targets_skipped_recent_count;
     stats.targets_skipped_unreadable_count = scan.targets_skipped_unreadable_count;
     stats.errors.extend_from(&scan.errors);
+
+    let mut stat_warned = false;
+    let baseline_usage = if matches!(strategy, CleanupStrategy::Pressure { .. }) {
+        stat_watch_path_once(watch_path, &mut stat_warned)
+    } else {
+        None
+    };
+    let mut simulated_freed_bytes: u64 = 0;
 
     for (link_path, mtime_ns) in &scan.stale_results {
         let age = format_age(now_ns.age_since(*mtime_ns));
@@ -577,17 +680,44 @@ pub fn log_user_dry_run(
             format_bytes(tombstone.size_bytes)
         ));
         stats.targets_removed.record(tombstone.size_bytes);
+        simulated_freed_bytes = simulated_freed_bytes.saturating_add(tombstone.size_bytes);
     }
 
+    let mut target_reached = false;
     for candidate in &scan.target_candidates {
-        let size_text = format_bytes(candidate.size_bytes);
         let label = candidate.kind.label();
-        let reason_text = match &candidate.reason {
-            CleanupReason::MergedWorktree { .. } => "merged worktree".to_string(),
-            CleanupReason::Idle { mtime_latest_ns } => {
-                format!("idle {}", format_age(now_ns.age_since(*mtime_latest_ns)))
+        if target_reached {
+            log(&format!(
+                "[dry-run] would skip {label} (free-space target reached): {}",
+                candidate.path.display()
+            ));
+            continue;
+        }
+        if let CleanupStrategy::Pressure {
+            target_free_bytes,
+            threshold,
+        } = strategy
+            && let Some(ref base) = baseline_usage
+        {
+            let projected = base.simulate_freed(simulated_freed_bytes);
+            if is_free_space_target_met(&projected, threshold, target_free_bytes) {
+                target_reached = true;
+                log(&format!(
+                    "[dry-run] would reach free-space target ({} free >= {} target, {}% used); stopping build artifact cleanup",
+                    format_bytes(projected.available_bytes),
+                    format_bytes(target_free_bytes),
+                    projected.used_percent,
+                ));
+                log(&format!(
+                    "[dry-run] would skip {label} (free-space target reached): {}",
+                    candidate.path.display()
+                ));
+                continue;
             }
-        };
+        }
+
+        let size_text = format_bytes(candidate.size_bytes);
+        let reason_text = format_candidate_reason(&candidate.reason, now_ns);
         log(&format!(
             "[dry-run] would remove {label}: {} ({size_text}, {reason_text})",
             candidate.path.display()
@@ -598,9 +728,24 @@ pub fn log_user_dry_run(
                 stats.frontend_caches_removed.record(candidate.size_bytes)
             }
         }
+        simulated_freed_bytes = simulated_freed_bytes.saturating_add(candidate.size_bytes);
     }
 
-    if !profiles.is_empty() {
+    let skip_profiles_target_met = match (strategy, baseline_usage.as_ref()) {
+        (
+            CleanupStrategy::Pressure {
+                target_free_bytes,
+                threshold,
+            },
+            Some(base),
+        ) => {
+            let projected = base.simulate_freed(simulated_freed_bytes);
+            is_free_space_target_met(&projected, threshold, target_free_bytes)
+        }
+        _ => false,
+    };
+
+    if !profiles.is_empty() && !skip_profiles_target_met {
         if process::find_executable_in_path("nix-env").is_none() {
             stats.record_phase_error("nix-env not found on PATH");
         } else {
@@ -615,6 +760,25 @@ pub fn log_user_dry_run(
     }
 
     stats
+}
+
+fn format_candidate_reason(reason: &CleanupReason, now_ns: TimestampNs) -> String {
+    match reason {
+        CleanupReason::MergedWorktree { .. } => "merged worktree".to_string(),
+        CleanupReason::PressureLru {
+            mtime_latest_ns, ..
+        } => {
+            format!(
+                "idle {}, pressure",
+                format_age(now_ns.age_since(*mtime_latest_ns))
+            )
+        }
+        CleanupReason::Idle {
+            mtime_latest_ns, ..
+        } => {
+            format!("idle {}", format_age(now_ns.age_since(*mtime_latest_ns)))
+        }
+    }
 }
 
 /// Delete a `target/` tombstone left by an earlier run whose delete stopped partway.
@@ -655,11 +819,14 @@ fn remove_target_tombstone(
 }
 
 /// Apply Phase 1 deletions after re-verifying safety preconditions at use time.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_user_cleanup(
     projects_dir: &SafeProjectsDir,
+    watch_path: &AbsPath,
     scan: &ProjectScanResult,
     profiles: &[NonRootAbsPath],
     nix_gc_age_days: NixGcAgeDays,
+    strategy: CleanupStrategy,
     cutoffs: UserCleanupCutoffs,
     deadline: Instant,
 ) -> UserPhaseStats {
@@ -673,6 +840,13 @@ pub fn apply_user_cleanup(
     stats.targets_skipped_recent_count = scan.targets_skipped_recent_count;
     stats.targets_skipped_unreadable_count = scan.targets_skipped_unreadable_count;
     stats.errors.extend_from(&scan.errors);
+
+    let mut stat_warned = false;
+    let baseline_usage = if matches!(strategy, CleanupStrategy::Pressure { .. }) {
+        stat_watch_path_once(watch_path, &mut stat_warned)
+    } else {
+        None
+    };
 
     for (link_path, _scanned_mtime_ns) in &scan.stale_results {
         match sys::verify_and_unlink_stale_nix_symlink(
@@ -718,8 +892,56 @@ pub fn apply_user_cleanup(
     }
 
     let git_bin = process::find_executable_in_path("git");
+    let mut target_reached = false;
 
     for candidate in &scan.target_candidates {
+        let label = candidate.kind.label();
+        if Instant::now() >= deadline {
+            stats.record_phase_error(
+                "user phase build artifact cleanup stopped: timeout budget exhausted",
+            );
+            break;
+        }
+        if target_reached {
+            log(&format!(
+                "skipped {label} (free-space target reached): {}",
+                candidate.path.display()
+            ));
+            continue;
+        }
+        if let CleanupStrategy::Pressure {
+            target_free_bytes,
+            threshold,
+        } = strategy
+        {
+            let tracked_freed = stats
+                .targets_removed
+                .freed_bytes()
+                .saturating_add(stats.frontend_caches_removed.freed_bytes());
+            let live_usage = current_watch_usage(
+                watch_path,
+                baseline_usage.as_ref(),
+                tracked_freed,
+                &mut stat_warned,
+            );
+            if let Some(current) = live_usage
+                && is_free_space_target_met(&current, threshold, target_free_bytes)
+            {
+                target_reached = true;
+                log(&format!(
+                    "reached free-space target ({} free >= {} target, {}% used); stopping build artifact cleanup",
+                    format_bytes(current.available_bytes),
+                    format_bytes(target_free_bytes),
+                    current.used_percent,
+                ));
+                log(&format!(
+                    "skipped {label} (free-space target reached): {}",
+                    candidate.path.display()
+                ));
+                continue;
+            }
+        }
+
         let size_text = format_bytes(candidate.size_bytes);
 
         match candidate.kind {
@@ -851,7 +1073,28 @@ pub fn apply_user_cleanup(
         }
     }
 
-    if !profiles.is_empty() {
+    let skip_profiles_target_met = target_reached
+        || match strategy {
+            CleanupStrategy::Pressure {
+                target_free_bytes,
+                threshold,
+            } => {
+                let tracked_freed = stats
+                    .targets_removed
+                    .freed_bytes()
+                    .saturating_add(stats.frontend_caches_removed.freed_bytes());
+                current_watch_usage(
+                    watch_path,
+                    baseline_usage.as_ref(),
+                    tracked_freed,
+                    &mut stat_warned,
+                )
+                .is_some_and(|cur| is_free_space_target_met(&cur, threshold, target_free_bytes))
+            }
+            CleanupStrategy::AgeBased { .. } => false,
+        };
+
+    if !profiles.is_empty() && !skip_profiles_target_met {
         let Some(nix_env) = process::find_executable_in_path("nix-env") else {
             stats.record_phase_error("nix-env not found on PATH");
             return stats;
@@ -922,11 +1165,65 @@ fn recheck_candidate_eligibility(
     stats: &mut UserPhaseStats,
 ) -> Option<String> {
     let label = kind.label();
+    let scope_dir = reason.scope_dir();
+
+    // Always re-verify active processes (open editor/shell) right before deletion.
+    match sys::is_dir_busy(scope_dir) {
+        Ok(false) => {}
+        Ok(true) => {
+            stats.targets_skipped_active_count += 1;
+            log(&format!(
+                "skipped {label} (open editor/shell or active process entered {} during scan): {}",
+                scope_dir.display(),
+                candidate_path.display()
+            ));
+            return None;
+        }
+        Err(err) => {
+            stats.targets_skipped_active_count += 1;
+            log(&format!(
+                "warning: skipped {label} (process check failed during re-check): {} ({err})",
+                candidate_path.display()
+            ));
+            return None;
+        }
+    }
+
+    // Re-verify active `lune` flows right before deletion to close the scan-to-delete window.
+    let active_flows = lune::query_active_flows();
+    let canon_scope = fs::canonicalize(scope_dir.as_path()).ok();
+    let canon_candidate = fs::canonicalize(candidate_path.as_path()).ok();
+    match active_flows.protection_for(
+        scope_dir,
+        canon_scope.as_deref(),
+        Some(candidate_path),
+        canon_candidate.as_deref(),
+    ) {
+        LuneProtection::Clear => {}
+        LuneProtection::ActiveFlow(badge) => {
+            stats.targets_skipped_active_count += 1;
+            log(&format!(
+                "skipped {label} (lune flow started during scan: {badge}): {}",
+                candidate_path.display()
+            ));
+            return None;
+        }
+        LuneProtection::ProbeUnavailable(err) => {
+            stats.targets_skipped_active_count += 1;
+            log(&format!(
+                "warning: skipped {label} (lune flow list failed during re-check: {err}): {}",
+                candidate_path.display()
+            ));
+            return None;
+        }
+    }
+
     match reason {
         CleanupReason::MergedWorktree {
             worktree,
             branch,
             head_oid,
+            ..
         } => {
             let Some(git_path) = git_bin else {
                 stats.targets_skipped_active_count += 1;
@@ -952,76 +1249,81 @@ fn recheck_candidate_eligibility(
                 ));
                 return None;
             }
-            match sys::is_dir_busy(worktree) {
-                Ok(false) => Some("merged worktree".to_string()),
-                Ok(true) => {
-                    stats.targets_skipped_active_count += 1;
+            Some("merged worktree".to_string())
+        }
+        CleanupReason::PressureLru {
+            mtime_latest_ns, ..
+        } => {
+            let age = format_age(cutoffs.now_ns().age_since(*mtime_latest_ns));
+            Some(format!("idle {age}, pressure"))
+        }
+        CleanupReason::Idle { cutoff_ns, .. } => {
+            match latest_artifact_mtime_ns(
+                candidate_path,
+                MtimeCutoff::AtMost(*cutoff_ns),
+                TARGET_MTIME_DEPTH_MAX,
+                kind.skip_mtime_children(),
+            ) {
+                TreeFreshness::Stale(mtime_ns) => {
+                    let age = format_age(cutoffs.now_ns().age_since(mtime_ns));
+                    Some(format!("idle {age}"))
+                }
+                TreeFreshness::Recent => {
+                    stats.targets_skipped_recent_count += 1;
                     log(&format!(
-                        "skipped {label} (process entered worktree during scan): {}",
+                        "skipped {label} (modified during scan): {}",
                         candidate_path.display()
                     ));
                     None
                 }
-                Err(err) => {
-                    stats.targets_skipped_active_count += 1;
+                TreeFreshness::Unreadable(err) => {
+                    stats.targets_skipped_unreadable_count += 1;
                     log(&format!(
-                        "warning: skipped {label} (process check failed during re-check): {} ({err})",
+                        "warning: skipped {label} (unreadable during re-check): {} ({err})",
+                        candidate_path.display()
+                    ));
+                    None
+                }
+                TreeFreshness::LimitExceeded => {
+                    stats.targets_skipped_unreadable_count += 1;
+                    log(&format!(
+                        "warning: skipped {label} (walk limit exceeded during re-check): {}",
                         candidate_path.display()
                     ));
                     None
                 }
             }
         }
-        CleanupReason::Idle { .. } => match latest_artifact_mtime_ns(
-            candidate_path,
-            cutoffs.target_mtime_max_ns(),
-            TARGET_MTIME_DEPTH_MAX,
-            kind.skip_mtime_children(),
-        ) {
-            TreeFreshness::Stale(mtime_ns) => {
-                let age = format_age(cutoffs.now_ns().age_since(mtime_ns));
-                Some(format!("idle {age}"))
-            }
-            TreeFreshness::Recent => {
-                stats.targets_skipped_recent_count += 1;
-                log(&format!(
-                    "skipped {label} (modified during scan): {}",
-                    candidate_path.display()
-                ));
-                None
-            }
-            TreeFreshness::Unreadable(err) => {
-                stats.targets_skipped_unreadable_count += 1;
-                log(&format!(
-                    "warning: skipped {label} (unreadable during re-check): {} ({err})",
-                    candidate_path.display()
-                ));
-                None
-            }
-            TreeFreshness::LimitExceeded => {
-                stats.targets_skipped_unreadable_count += 1;
-                log(&format!(
-                    "warning: skipped {label} (walk limit exceeded during re-check): {}",
-                    candidate_path.display()
-                ));
-                None
-            }
-        },
     }
 }
 
 /// Remove stale `/tmp/nix-*`, `/tmp/cargo-mutants-*`, and `/tmp/*-mutants-target`
 /// directories (Linux only).
+///
+/// `prior_simulated_freed_bytes` carries Phase 1's projected dry-run savings into
+/// Phase 2a's pressure target simulation (`0` in `Apply` mode).
+#[allow(clippy::too_many_arguments)]
 pub fn clean_nix_tmp_dirs(
     tmp_dir: &NonRootAbsPath,
+    watch_path: &AbsPath,
     tmp_age: AgeDurationNs,
     mutants_tmp_age: AgeDurationNs,
+    strategy: CleanupStrategy,
     mode: CleanupMode,
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
+    prior_simulated_freed_bytes: u64,
 ) -> TmpCleanupStats {
-    let cutoffs = TmpCleanupCutoffs::new(now_ns, tmp_age, mutants_tmp_age);
-    let scan = scan_stale_nix_tmp_dirs(tmp_dir, tmp_age, mutants_tmp_age, now_ns, owner_filter_uid);
+    let pressure_mode = matches!(strategy, CleanupStrategy::Pressure { .. });
+    let cutoffs = TmpCleanupCutoffs::new(now_ns, tmp_age, mutants_tmp_age, pressure_mode);
+    let scan = scan_stale_nix_tmp_dirs(
+        tmp_dir,
+        tmp_age,
+        mutants_tmp_age,
+        pressure_mode,
+        now_ns,
+        owner_filter_uid,
+    );
     let mut stats = TmpCleanupStats {
         dirs_removed: RemovedBatch::None,
         dirs_skipped_active_count: scan.dirs_skipped_active_count,
@@ -1032,10 +1334,14 @@ pub fn clean_nix_tmp_dirs(
 
     remove_stale_tmp_dirs(
         tmp_dir,
+        watch_path,
         &scan.stale_dirs,
+        strategy,
         mode,
         cutoffs,
+        now_ns,
         owner_filter_uid,
+        prior_simulated_freed_bytes,
         &mut stats,
     );
 
@@ -1055,29 +1361,121 @@ pub fn clean_nix_tmp_dirs(
 }
 
 /// Apply deletion (or dry-run tally) over discovered stale `/tmp` directories.
+#[allow(clippy::too_many_arguments)]
 pub fn remove_stale_tmp_dirs(
     tmp_root: &NonRootAbsPath,
+    watch_path: &AbsPath,
     stale_dirs: &[TmpCandidate],
+    strategy: CleanupStrategy,
     mode: CleanupMode,
     cutoffs: TmpCleanupCutoffs,
+    now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
+    prior_simulated_freed_bytes: u64,
     stats: &mut TmpCleanupStats,
 ) {
     assert!(stale_dirs.len() <= CANDIDATES_MAX);
+    let mut stat_warned = false;
+    let baseline_usage = if matches!(strategy, CleanupStrategy::Pressure { .. }) {
+        stat_watch_path_once(watch_path, &mut stat_warned)
+    } else {
+        None
+    };
+    let mut target_reached = false;
+
     if mode.is_dry_run() {
+        let mut simulated_freed_bytes: u64 = prior_simulated_freed_bytes;
         for candidate in stale_dirs {
+            if target_reached {
+                log(&format!(
+                    "[dry-run] would skip {} (free-space target reached)",
+                    candidate.path.display()
+                ));
+                continue;
+            }
+            if let CleanupStrategy::Pressure {
+                target_free_bytes,
+                threshold,
+            } = strategy
+                && let Some(ref base) = baseline_usage
+            {
+                let projected = base.simulate_freed(simulated_freed_bytes);
+                if is_free_space_target_met(&projected, threshold, target_free_bytes) {
+                    target_reached = true;
+                    log(&format!(
+                        "[dry-run] would reach free-space target ({} free >= {} target, {}% used); stopping /tmp cleanup",
+                        format_bytes(projected.available_bytes),
+                        format_bytes(target_free_bytes),
+                        projected.used_percent,
+                    ));
+                    log(&format!(
+                        "[dry-run] would skip {} (free-space target reached)",
+                        candidate.path.display()
+                    ));
+                    continue;
+                }
+            }
+            let age = format_age(now_ns.age_since(candidate.mtime_latest_ns));
+            log(&format!(
+                "[dry-run] would remove {} ({}, idle {age})",
+                candidate.path.display(),
+                format_bytes(candidate.size_bytes),
+            ));
             stats.dirs_removed.record(candidate.size_bytes);
+            simulated_freed_bytes = simulated_freed_bytes.saturating_add(candidate.size_bytes);
         }
         return;
     }
 
     for candidate in stale_dirs {
         let entry_path = &candidate.path;
+        if target_reached {
+            log(&format!(
+                "skipped {} (free-space target reached)",
+                entry_path.display()
+            ));
+            continue;
+        }
+        if let CleanupStrategy::Pressure {
+            target_free_bytes,
+            threshold,
+        } = strategy
+        {
+            let live_usage = current_watch_usage(
+                watch_path,
+                baseline_usage.as_ref(),
+                stats.dirs_removed.freed_bytes(),
+                &mut stat_warned,
+            );
+            if let Some(current) = live_usage
+                && is_free_space_target_met(&current, threshold, target_free_bytes)
+            {
+                target_reached = true;
+                log(&format!(
+                    "reached free-space target ({} free >= {} target, {}% used); stopping /tmp cleanup",
+                    format_bytes(current.available_bytes),
+                    format_bytes(target_free_bytes),
+                    current.used_percent,
+                ));
+                log(&format!(
+                    "skipped {} (free-space target reached)",
+                    entry_path.display()
+                ));
+                continue;
+            }
+        }
+
         let entry_name = entry_path.file_name();
         match candidate.kind {
             TmpDirKind::Nix => {
-                if parse_nix_tmp_pid(&entry_name).is_some_and(sys::is_pid_alive) {
+                if let Some(pid) = parse_nix_tmp_pid(&entry_name)
+                    && sys::is_pid_alive(pid)
+                {
                     stats.dirs_skipped_active_count += 1;
+                    log(&format!(
+                        "skipped {} (owning nix PID {pid} became active)",
+                        entry_path.display()
+                    ));
                     continue;
                 }
             }
@@ -1085,6 +1483,10 @@ pub fn remove_stale_tmp_dirs(
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;
+                    log(&format!(
+                        "skipped {} (open files or active process during re-check)",
+                        entry_path.display()
+                    ));
                     continue;
                 }
                 Err(err) => {
@@ -1097,7 +1499,7 @@ pub fn remove_stale_tmp_dirs(
                 }
             },
         }
-        let cutoff_ns = cutoffs.cutoff_for(candidate.kind);
+        let cutoff = cutoffs.cutoff_for(candidate.kind);
 
         // Pin the candidate directory via `O_DIRECTORY | O_NOFOLLOW`, verify ownership
         // and recency on that exact `dirfd`, then delete the same pinned inode without
@@ -1131,10 +1533,14 @@ pub fn remove_stale_tmp_dirs(
                 continue;
             }
         };
-        match inspect_open_tmp_tree(inspect_stream, root_stat, cutoff_ns) {
+        match inspect_open_tmp_tree(inspect_stream, root_stat, cutoff) {
             TreeFreshness::Stale(_) => {}
             TreeFreshness::Recent => {
                 stats.dirs_skipped_recent_count += 1;
+                log(&format!(
+                    "skipped {} (modified during scan)",
+                    entry_path.display()
+                ));
                 continue;
             }
             TreeFreshness::Unreadable(err) => {
@@ -1160,6 +1566,10 @@ pub fn remove_stale_tmp_dirs(
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;
+                    log(&format!(
+                        "skipped {} (process entered mutants dir before delete)",
+                        entry_path.display()
+                    ));
                     continue;
                 }
                 Err(err) => {
@@ -1175,6 +1585,16 @@ pub fn remove_stale_tmp_dirs(
 
         match opened.remove_all() {
             Ok(()) => {
+                let age = format_age(now_ns.age_since(candidate.mtime_latest_ns));
+                log(&format!(
+                    "removed {}: {} ({}, idle {age})",
+                    match candidate.kind {
+                        TmpDirKind::Nix => "stale /tmp nix dir",
+                        TmpDirKind::Mutants => "/tmp mutants dir",
+                    },
+                    entry_path.display(),
+                    format_bytes(candidate.size_bytes),
+                ));
                 stats.dirs_removed.record(candidate.size_bytes);
             }
             Err(err) => {

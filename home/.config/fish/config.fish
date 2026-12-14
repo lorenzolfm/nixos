@@ -1,7 +1,52 @@
 source ~/.config/fish/aliases
 
 if status is-interactive
-    # Commands to run in interactive sessions can go here
+    # Warn when the running NixOS/nix-darwin generation lags behind ~/.config/nixos/main.
+    function __nixos_check_rebuild_drift
+        set -l repo ~/.config/nixos/main
+        test -d "$repo"; or return
+
+        set -l head_rev (git --no-optional-locks -C "$repo" rev-parse --verify --quiet HEAD 2>/dev/null)
+        string match -qr '^[0-9a-f]{40}$' -- "$head_rev"; or return
+
+        set -l running_rev ""
+        if test -r /etc/nixos-revision
+            set running_rev (string replace -r -- '-dirty$' '' (string trim (cat /etc/nixos-revision 2>/dev/null)))
+        end
+
+        if string match -qr '^[0-9a-f]{40}$' -- "$running_rev"
+            if test "$running_rev" = "$head_rev"
+                return
+            end
+            set -l short_run (string sub -l 7 -- "$running_rev")
+            set -l short_head (string sub -l 7 -- "$head_rev")
+            set -l subject (git --no-optional-locks -C "$repo" log -1 --format=%s "$head_rev" 2>/dev/null)
+            if git --no-optional-locks -C "$repo" merge-base --is-ancestor "$running_rev" "$head_rev" 2>/dev/null
+                set -l behind (git --no-optional-locks -C "$repo" rev-list --count "$running_rev..$head_rev" 2>/dev/null)
+                set_color yellow
+                echo "warning: running generation ($short_run) is $behind commit(s) behind main ($short_head: $subject) — run `rebuild`"
+                set_color normal
+            else
+                set_color yellow
+                echo "warning: running generation ($short_run) differs from main ($short_head: $subject) — run `rebuild`"
+                set_color normal
+            end
+        else if test -L /run/current-system
+            # Fallback for generations built before /etc/nixos-revision existed.
+            set -l sys_mtime (stat -c %Y /run/current-system 2>/dev/null; or stat -f %m /run/current-system 2>/dev/null)
+            set -l head_time (git --no-optional-locks -C "$repo" log -1 --format=%ct "$head_rev" 2>/dev/null)
+            if string match -qr '^[0-9]+$' -- "$sys_mtime"
+                and string match -qr '^[0-9]+$' -- "$head_time"
+                and test "$sys_mtime" -gt 0 -a "$head_time" -gt "$sys_mtime"
+                set -l short_head (string sub -l 7 -- "$head_rev")
+                set -l subject (git --no-optional-locks -C "$repo" log -1 --format=%s "$head_rev" 2>/dev/null)
+                set_color yellow
+                echo "warning: running generation predates main ($short_head: $subject) — run `rebuild`"
+                set_color normal
+            end
+        end
+    end
+    __nixos_check_rebuild_drift
 end
 
 set -g fish_greeting

@@ -1,0 +1,24 @@
+# Machine-local Cargo defaults managed by Home Manager.
+# Repo-local .cargo/config.toml stays git-tracked and clean.
+
+[build]
+# Shared content-addressed compiler cache across every worktree (capped at 20G
+# by SCCACHE_CACHE_SIZE). A shared CARGO_TARGET_DIR or CARGO_BUILD_BUILD_DIR is
+# unsafe with parallel worktrees: Cargo's mtime freshness check collides on
+# identical package name/version (causing one worktree to execute another's
+# binary) and locks the directory across parallel flows.
+rustc-wrapper = "sccache"
+# Incremental compilation writes 10-12 GiB of target/debug/incremental per
+# worktree and forces sccache to skip caching every incremental rustc call.
+# Disabling it removes incremental/ bloat and lets sccache share compiled
+# crates across worktrees. Override per-command with CARGO_INCREMENTAL=1.
+incremental = false
+
+[profile.dev]
+# Line tables preserve file:line panic backtraces while cutting dev/test
+# binary and rlib sizes substantially compared to full DWARF debuginfo.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# External dependencies rarely need DWARF symbols in dev/test builds.
+debug = false

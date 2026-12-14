@@ -6,6 +6,7 @@
     ./hardware-configuration.nix
     ./backup.nix
     ./disk-cleanup.nix
+    ./rebuild-drift.nix
     ./scb-repo.nix
     ./numes.nix
     ./rgb.nix
@@ -251,8 +252,9 @@
       # GL renderer instead.
       GSK_RENDERER = "ngl";
 
-      # Propagate the sccache size cap to systemd user sessions and GUI-launched
-      # editors/toolchains that do not source /etc/profile.
+      # Propagate sccache and its size cap to systemd user sessions and
+      # GUI-launched editors/toolchains that do not source /etc/profile.
+      RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
       SCCACHE_CACHE_SIZE = "20G";
     };
 
