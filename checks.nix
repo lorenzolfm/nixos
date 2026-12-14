@@ -39,18 +39,33 @@
   checkSkills = pkgs.writeShellApplication {
     name = "check-skills";
     runtimeInputs = [
+      pkgs.coreutils
       pkgs.git
       pkgs.jq
     ];
     text = ''
+      if [ "$#" -lt 2 ]; then
+        printf '%s\n' "usage: check-skills <skills-dir> <lock-file> [local-skill ...]" >&2
+        exit 2
+      fi
+
       skills_dir="$1"
       lock_file="$2"
       shift 2
       local_skills=("$@")
 
+      if [ ! -d "$skills_dir" ]; then
+        printf '%s\n' "check-skills: skills directory does not exist or is not a directory: $skills_dir" >&2
+        exit 1
+      fi
+      if [ ! -f "$lock_file" ]; then
+        printf '%s\n' "check-skills: lock file does not exist or is not a regular file: $lock_file" >&2
+        exit 1
+      fi
+
       failed=
       fail() {
-        echo "$1" >&2
+        printf '%s\n' "$1" >&2
         failed=1
       }
 
@@ -65,19 +80,50 @@
         fi
       done
 
-      locked_out="$(jq -r '.skills | keys[]' "$lock_file")"
+      # Parse .skill-lock.json once at the boundary into NUL-delimited
+      # (name, skillFolderHash) pairs so empty keys and unusual names survive.
+      lock_entries=()
+      mapfile -d "" -t lock_entries < <(
+        jq -j '
+          if (type == "object") and (.skills | type == "object") then
+            .skills | to_entries[] |
+              if (.key | contains("\u0000")) then
+                error("home/.agents/.skill-lock.json contains a skill name with a NUL byte.")
+              else
+                .key, "\u0000",
+                (if (.value | type == "object")
+                    and (.value.skillFolderHash | type == "string")
+                    and (.value.skillFolderHash | contains("\u0000") | not)
+                  then .value.skillFolderHash
+                  else ""
+                end),
+                "\u0000"
+              end
+          else
+            error("home/.agents/.skill-lock.json must be a JSON object with a .skills object.")
+          end
+        ' "$lock_file"
+      )
+      wait "$!"
+      if [ "$(( ''${#lock_entries[@]} % 2 ))" -ne 0 ]; then
+        printf '%s\n' "check-skills: internal error: odd number of parsed lock entries." >&2
+        exit 1
+      fi
+
       locked=()
       declare -A locked_set=()
-      if [ -n "$locked_out" ]; then
-        mapfile -t locked <<<"$locked_out"
-        for name in "''${locked[@]}"; do
-          if [ -z "$name" ]; then
-            fail "home/.agents/.skill-lock.json contains an empty skill name."
-            continue
-          fi
-          locked_set["$name"]=1
-        done
-      fi
+      declare -A locked_hash=()
+      for ((i = 0; i < ''${#lock_entries[@]}; i += 2)); do
+        name="''${lock_entries[i]}"
+        hash="''${lock_entries[i + 1]}"
+        if [ -z "$name" ]; then
+          fail "home/.agents/.skill-lock.json contains an empty skill name."
+          continue
+        fi
+        locked+=("$name")
+        locked_set["$name"]=1
+        locked_hash["$name"]="$hash"
+      done
 
       local_unique=()
       declare -A local_set=()
@@ -101,7 +147,7 @@
       done
 
       for name in "''${locked[@]}"; do
-        if [ -n "$name" ] && [ -z "''${installed_set[$name]:-}" ]; then
+        if [ -z "''${installed_set[$name]:-}" ]; then
           fail "$name is in home/.agents/.skill-lock.json but not installed."
         fi
       done
@@ -125,14 +171,22 @@
       if [ "''${#to_hash[@]}" -gt 0 ]; then
         git_dir="$(mktemp -d)"
         trap 'rm -rf "$git_dir"' EXIT
-        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
-          GIT_DIR="$git_dir" GIT_WORK_TREE="$skills_dir" git init --quiet
-        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
-          GIT_DIR="$git_dir" GIT_WORK_TREE="$skills_dir" git add --all --force
+        git_dir="$(realpath "$git_dir")"
+
+        unset GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+        export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
+        GIT_DIR="$git_dir" git init --quiet --bare
+        GIT_DIR="$git_dir" GIT_WORK_TREE="." \
+          git -C "$skills_dir" --literal-pathspecs add --all --force -- "''${to_hash[@]}"
         tree="$(GIT_DIR="$git_dir" git write-tree)"
+        if [[ ! "$tree" =~ ^[0-9a-f]{40}$ ]]; then
+          printf '%s\n' "check-skills: internal error: git write-tree returned '$tree', not a git tree hash." >&2
+          exit 1
+        fi
 
         for name in "''${to_hash[@]}"; do
-          hash="$(jq -r --arg name "$name" '.skills[$name].skillFolderHash | if type == "string" then . else "" end' "$lock_file")"
+          hash="''${locked_hash[$name]}"
           # An empty or malformed hash would otherwise make a naive comparison
           # silently pass or misreport the problem.
           if [[ ! "$hash" =~ ^[0-9a-f]{40}$ ]]; then
@@ -207,14 +261,15 @@ in
 
       tree_hash() {
         local dir="$1"
-        local g
-        g="$(mktemp -d)"
+        local git_dir
+        git_dir="$(mktemp -d)"
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
-          GIT_DIR="$g" GIT_WORK_TREE="$dir" git init --quiet
+          GIT_DIR="$git_dir" GIT_WORK_TREE="$dir" git init --quiet
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
-          GIT_DIR="$g" GIT_WORK_TREE="$dir" git add --all --force
-        GIT_DIR="$g" git write-tree
-        rm -rf "$g"
+          GIT_DIR="$git_dir" GIT_WORK_TREE="$dir" git add --all --force
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+          GIT_DIR="$git_dir" git write-tree
+        rm -rf "$git_dir"
       }
 
       assert_passes() {
@@ -224,6 +279,12 @@ in
         err="$(mktemp)"
         if ! check-skills "$@" 2>"$err"; then
           echo "skills-test: expected $name to pass, got:" >&2
+          cat "$err" >&2
+          rm -f "$err"
+          exit 1
+        fi
+        if [ -s "$err" ]; then
+          echo "skills-test: $name passed, but wrote unexpected stderr:" >&2
           cat "$err" >&2
           rm -f "$err"
           exit 1
@@ -258,45 +319,75 @@ in
       pinned_hash="$(tree_hash "$work/skills/pinned")"
 
       jq -n --arg h "$pinned_hash" '{version: 3, skills: {pinned: {skillFolderHash: $h}}}' > "$work/lock.json"
+      jq -n '{version: 3, skills: {}}' > "$work/empty-lock.json"
 
-      # Locked + local passes, and editing the local skill still passes.
+      # Locked + local passes, editing the local skill still passes, and an
+      # embedded .git inside a local skill does not interfere with hashing.
       assert_passes "locked-and-local" "$work/skills" "$work/lock.json" local-one
       printf 'edited local skill\n' > "$work/skills/local-one/SKILL.md"
       assert_passes "edited-local" "$work/skills" "$work/lock.json" local-one
+      mkdir -p "$work/skills/local-one/.git"
+      assert_passes "local-with-dotgit" "$work/skills" "$work/lock.json" local-one
+      rm -rf "$work/skills/local-one/.git"
 
-      # Works when localSkills is empty.
+      # Works when localSkills is empty, and when .skills is empty (local-only).
       mkdir -p "$work/only-locked/pinned"
       printf 'pinned skill\n' > "$work/only-locked/pinned/SKILL.md"
       assert_passes "no-local-skills" "$work/only-locked" "$work/lock.json"
+
+      mkdir -p "$work/only-local/local-one"
+      printf 'local skill\n' > "$work/only-local/local-one/SKILL.md"
+      assert_passes "only-local-skills" "$work/only-local" "$work/empty-lock.json" local-one
+
+      # Boundary preconditions: missing args, missing skills dir, missing lock file.
+      assert_fails "missing-args" "usage: check-skills" "$work/skills"
+      assert_fails "missing-skills-dir" "does not exist or is not a directory" \
+        "$work/does-not-exist" "$work/empty-lock.json"
+      assert_fails "missing-lock-file" "does not exist or is not a regular file" \
+        "$work/skills" "$work/does-not-exist.json"
 
       # Unlisted directory fails.
       assert_fails "unlisted-skill" "local-one is not in home/.agents/.skill-lock.json" \
         "$work/skills" "$work/lock.json"
 
-      # Locked skill missing from disk fails.
+      # Locked skill missing from disk (or replaced by a symlink) fails.
       mkdir -p "$work/empty"
       assert_fails "missing-locked" "pinned is in home/.agents/.skill-lock.json but not installed" \
         "$work/empty" "$work/lock.json"
+      mkdir -p "$work/symlinked"
+      ln -s "$work/skills/pinned" "$work/symlinked/pinned"
+      assert_fails "symlinked-locked" "pinned is in home/.agents/.skill-lock.json but not installed" \
+        "$work/symlinked" "$work/lock.json"
 
-      # Stale localSkills entry fails.
+      # Stale, empty, overlapping, and duplicate localSkills entries fail.
       assert_fails "stale-local" "gone is in localSkills but not installed" \
         "$work/skills" "$work/lock.json" local-one gone
-
-      # Overlap between localSkills and lock fails.
+      assert_fails "empty-local" "localSkills contains an empty skill name" \
+        "$work/skills" "$work/lock.json" local-one ""
       assert_fails "overlap-local-locked" "pinned is in both localSkills and home/.agents/.skill-lock.json" \
         "$work/skills" "$work/lock.json" local-one pinned
-
-      # Duplicate localSkills entry fails.
       assert_fails "duplicate-local" "localSkills lists local-one more than once" \
         "$work/skills" "$work/lock.json" local-one local-one
 
-      # Modified locked skill fails hash check.
+      # Modified or empty locked skill fails hash check.
       printf 'tampered\n' > "$work/skills/pinned/SKILL.md"
       assert_fails "hash-mismatch" "pinned differs from the version the lock file pins" \
         "$work/skills" "$work/lock.json" local-one
       printf 'pinned skill\n' > "$work/skills/pinned/SKILL.md"
+      mkdir -p "$work/empty-pinned/pinned"
+      assert_fails "empty-locked-dir" "pinned differs from the version the lock file pins" \
+        "$work/empty-pinned" "$work/lock.json"
 
-      # Malformed or empty skillFolderHash fails.
+      # Malformed lock file shapes and skillFolderHash values fail cleanly.
+      jq -n '{version: 3, skills: []}' > "$work/bad-lock.json"
+      assert_fails "array-skills" "must be a JSON object with a .skills object" \
+        "$work/empty" "$work/bad-lock.json"
+      jq -n --arg h "$pinned_hash" '{version: 3, skills: {"": {skillFolderHash: $h}}}' > "$work/bad-lock.json"
+      assert_fails "sole-empty-lock-key" "home/.agents/.skill-lock.json contains an empty skill name" \
+        "$work/empty" "$work/bad-lock.json"
+      jq -n '{version: 3, skills: {pinned: "not-an-object"}}' > "$work/bad-lock.json"
+      assert_fails "non-object-entry" "not a git tree hash" \
+        "$work/skills" "$work/bad-lock.json" local-one
       jq -n '{version: 3, skills: {pinned: {skillFolderHash: ""}}}' > "$work/bad-lock.json"
       assert_fails "empty-hash" "not a git tree hash" \
         "$work/skills" "$work/bad-lock.json" local-one
