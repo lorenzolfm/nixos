@@ -12,9 +12,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::constants::{
-    AGE_DAYS_MAX, AGE_DURATION_NS_MAX, AGE_HOURS_MAX, ERROR_MESSAGE_BYTES_MAX, ERRORS_MAX,
-    FORBIDDEN_DELETE_PATHS, NANOS_PER_SECOND_U128, NOW_NS_MAX, PATH_COMPONENTS_MAX,
+    AGE_DAYS_MAX, AGE_DURATION_NS_MAX, AGE_HOURS_MAX, BYTES_PER_GIB, ERROR_MESSAGE_BYTES_MAX,
+    ERRORS_MAX, FORBIDDEN_DELETE_PATHS, NANOS_PER_SECOND_U128, NOW_NS_MAX, PATH_COMPONENTS_MAX,
     SECONDS_PER_DAY, SECONDS_PER_DAY_U128, SECONDS_PER_HOUR, SECONDS_PER_HOUR_U128,
+    TARGET_FREE_GIB_MAX,
 };
 
 /// Whether a cleanup run mutates the filesystem or only estimates and logs.
@@ -32,15 +33,32 @@ pub enum TargetAgePolicy {
     Explicit(AgeDurationNs),
 }
 
+/// How build outputs are selected and when cleanup stops.
+///
+/// Separates pressure-driven cleanup (reclaim largest least-recently-used outputs
+/// regardless of age until free space reaches the target) from forced cleanup on
+/// an already-healthy disk (clean only merged worktrees and age-stale outputs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupStrategy {
+    Pressure {
+        target_free_bytes: u64,
+        threshold: ThresholdPercent,
+    },
+    AgeBased {
+        target_age: AgeDurationNs,
+    },
+}
+
 /// Highest error severity encountered during a cleanup run.
 ///
-/// Collapses the two-boolean `(has_candidate_errors, has_phase_error)` pair so
-/// the illegal state `(false, true)` is unrepresentable.
+/// Distinguishes clean runs, partial failures (some candidates or one phase
+/// failed while other work succeeded — logged and exits 0), and total failure
+/// (every attempted phase failed with nothing reclaimed — exits 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunErrorSeverity {
     None,
-    CandidateOnly,
-    PhaseFailure,
+    PartialFailure,
+    TotalFailure,
 }
 
 impl CleanupMode {
@@ -436,6 +454,35 @@ impl ThresholdPercent {
 }
 
 impl fmt::Display for ThresholdPercent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// Optional absolute minimum free-space target in GiB (`0` disables the absolute floor
+/// and relies purely on `--threshold`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TargetFreeGib(u64);
+
+impl TargetFreeGib {
+    pub const ZERO: Self = Self(0);
+
+    pub fn try_from_i64(value: i64) -> Result<Self, String> {
+        u64::try_from(value)
+            .ok()
+            .filter(|v| *v <= TARGET_FREE_GIB_MAX)
+            .map(Self)
+            .ok_or_else(|| {
+                format!("--target-free-gib must be an integer in [0, {TARGET_FREE_GIB_MAX}]")
+            })
+    }
+
+    pub const fn as_bytes(self) -> u64 {
+        self.0 * BYTES_PER_GIB
+    }
+}
+
+impl fmt::Display for TargetFreeGib {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
     }

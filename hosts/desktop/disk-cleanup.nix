@@ -1,19 +1,22 @@
-# Every-15-minute threshold-triggered cleanup for safe Nix and Rust artifacts.
+# Every-5-minute pressure-driven cleanup for safe Nix and Rust artifacts.
 #
 # Runs as root so it can prune old NixOS system generations and stale
 # /tmp/nix-* and /tmp/*mutants* dirs; everything under /home/lorenzo and desktop
-# notifications drop privileges to `lorenzo`. Quiet when disk usage is below
-# 85%; logs to journald and notifies via libnotify when space is freed.
+# notifications drop privileges to `lorenzo`. Quiet when free space is at or
+# above the target (150 GiB / 15% free); logs to journald and notifies via
+# libnotify when space is freed.
 {
   config,
   lib,
   pkgs,
+  lune,
   ...
 }: let
   user = "lorenzo";
   home = "/home/${user}";
   package = pkgs.callPackage ../../pkgs/disk-cleanup {
     nix = config.nix.package;
+    lunePackage = lune.packages.${pkgs.stdenv.hostPlatform.system}.luned;
   };
 in {
   systemd = {
@@ -26,7 +29,7 @@ in {
     ];
 
     services.disk-cleanup = {
-      description = "Clean safe Nix and Rust artifacts when disk usage is high";
+      description = "Clean safe Nix and Rust artifacts when free space falls below target";
 
       # The timer owns when this runs. Without this, a rebuild that changes the
       # unit would block `nixos-rebuild` on a full GC/cleanup pass.
@@ -34,7 +37,7 @@ in {
 
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = "${lib.getExe package} --user ${user}";
+        ExecStart = "${lib.getExe package} --user ${user} --target-free-gib 150";
         TimeoutStartSec = "1h";
 
         Nice = 10;
@@ -61,13 +64,15 @@ in {
     };
 
     timers.disk-cleanup = {
-      description = "Check disk usage every 15 minutes and clean safe Nix and Rust artifacts";
+      description = "Check free disk space every 5 minutes and clean safe Nix and Rust artifacts";
       wantedBy = ["timers.target"];
       timerConfig = {
-        # Every 15 minutes, off :00/:15/:30/:45 to avoid quarter-hour crowding.
-        OnCalendar = "*-*-* *:02/15:00";
+        # Every 5 minutes, off :00/:05/... with tight accuracy so free space never
+        # stays below the 150 GiB target for more than ~5-6 minutes.
+        OnCalendar = "*-*-* *:01/5:00";
         Persistent = true;
-        RandomizedDelaySec = "1m";
+        AccuracySec = "15s";
+        RandomizedDelaySec = "15s";
         Unit = "disk-cleanup.service";
       };
     };

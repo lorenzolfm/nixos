@@ -11,35 +11,37 @@ use std::path::PathBuf;
 use crate::constants::CLI_ARGS_MAX;
 use crate::sys;
 use crate::types::{
-    AbsPath, AgeDurationNs, CleanupMode, NixGcAgeDays, NonRootAbsPath, SafeProjectsDir,
-    TargetAgePolicy, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, CleanupMode, CleanupStrategy, NixGcAgeDays, NonRootAbsPath,
+    SafeProjectsDir, TargetAgePolicy, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
 };
 
 pub const USAGE: &str = "\
 usage: disk-cleanup [OPTIONS]
 
-Clean safe Nix and Rust artifacts when disk usage hits a threshold.
+Clean safe Nix and Rust artifacts when free space falls below the target.
 
 options:
   -h, --help                    Show this help message and exit
-  --threshold PERCENT           Disk usage percentage that triggers cleanup (default: 85)
+  --threshold PERCENT           Disk usage percentage that triggers cleanup (default: 85, i.e. 15% free)
+  --target-free-gib GIB         Minimum free-space target in GiB; triggers pressure cleanup whenever free space is below max(100-threshold%, GIB) (default: 0)
   --user USER                   Target user whose ~/Projects and Nix profile are cleaned
   --projects-dir PATH           Projects directory to scan (default: <user-home>/Projects)
   --result-age-days DAYS        Minimum age in days for Nix result/result-* symlinks (default: 7)
-  --target-age-hours HOURS      Minimum idle time in hours before cleaning a target/cache dir (default: 24, or 2 above 90% usage)
+  --target-age-hours HOURS      Minimum idle time in hours for --force runs when disk is healthy (default: 24, or 2 above 90% usage)
   --nix-gc-age-days DAYS        Delete Nix profile generations older than N days (default: 14)
   --tmp-age-hours HOURS         Minimum idle time in hours for /tmp/nix-* dirs on Linux (default: 24)
-  --mutants-tmp-age-hours HOURS Minimum idle time in hours for /tmp/*mutants* dirs on Linux (default: 3)
+  --mutants-tmp-age-hours HOURS Minimum idle time in hours for /tmp/*mutants* dirs on Linux when healthy (default: 3)
   --lock-file PATH              Override advisory lockfile path (default: host lockfile)
   --dry-run                     Report what would be cleaned without deleting anything
-  --force                       Run cleanup regardless of current disk usage percentage
+  --force                       Run cleanup regardless of current free space
   --no-notify                   Disable desktop notification
-  --verbose                     Log even when disk usage is below the threshold
+  --verbose                     Log even when free space is above the target
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorArgs {
     pub threshold: ThresholdPercent,
+    pub target_free_gib: TargetFreeGib,
     pub user: UserName,
     pub projects_dir: Option<SafeProjectsDir>,
     pub result_age: AgeDurationNs,
@@ -59,8 +61,9 @@ pub struct OrchestratorArgs {
 pub struct UserPhaseWorkerArgs {
     pub user: UserName,
     pub projects_dir: SafeProjectsDir,
+    pub watch_path: AbsPath,
     pub result_age: AgeDurationNs,
-    pub target_age: AgeDurationNs,
+    pub strategy: CleanupStrategy,
     pub nix_gc_age_days: NixGcAgeDays,
     pub mode: CleanupMode,
     pub now_ns: TimestampNs,
@@ -102,12 +105,16 @@ where
     }
 
     let mut threshold: Option<ThresholdPercent> = None;
+    let mut target_free_gib: Option<TargetFreeGib> = None;
     let mut user: Option<UserName> = None;
     let mut projects_dir: Option<SafeProjectsDir> = None;
+    let mut watch_path: Option<AbsPath> = None;
     let mut result_age_days: Option<AgeDurationNs> = None;
     let mut result_age_ns: Option<AgeDurationNs> = None;
     let mut target_age_hours: Option<AgeDurationNs> = None;
     let mut target_age_ns: Option<AgeDurationNs> = None;
+    let mut target_free_bytes: Option<u64> = None;
+    let mut pressure_threshold: Option<ThresholdPercent> = None;
     let mut nix_gc_age_days = NixGcAgeDays::DEFAULT;
     let mut tmp_age: Option<AgeDurationNs> = None;
     let mut mutants_tmp_age: Option<AgeDurationNs> = None;
@@ -184,6 +191,64 @@ where
                     Err(msg) => return ParseOutcome::Error(msg),
                 };
                 threshold = Some(parsed);
+            }
+            "--target-free-gib" => {
+                orchestrator_only_flag.get_or_insert("--target-free-gib");
+                let raw = match take_value("--target-free-gib", inline_value, args, &mut index) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                let parsed = match parse_i64_arg("--target-free-gib", &raw)
+                    .and_then(TargetFreeGib::try_from_i64)
+                {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                target_free_gib = Some(parsed);
+            }
+            "--_target-free-bytes" => {
+                worker_only_flag.get_or_insert("--_target-free-bytes");
+                let raw = match take_value("--_target-free-bytes", inline_value, args, &mut index) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                let parsed = match parse_u64_arg("--_target-free-bytes", &raw) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                target_free_bytes = Some(parsed);
+            }
+            "--_pressure-threshold" => {
+                worker_only_flag.get_or_insert("--_pressure-threshold");
+                let raw = match take_value("--_pressure-threshold", inline_value, args, &mut index)
+                {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                let parsed = match parse_i64_arg("--_pressure-threshold", &raw)
+                    .and_then(ThresholdPercent::try_from_i64)
+                {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                pressure_threshold = Some(parsed);
+            }
+            "--_watch-path" => {
+                worker_only_flag.get_or_insert("--_watch-path");
+                let raw = match take_value("--_watch-path", inline_value, args, &mut index) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                if raw.is_empty() {
+                    return ParseOutcome::Error("--_watch-path must be non-empty".to_string());
+                }
+                let parsed = match AbsPath::from_absolute(&PathBuf::from(raw)) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return ParseOutcome::Error(format!("invalid --_watch-path: {err}"));
+                    }
+                };
+                watch_path = Some(parsed);
             }
             "--user" => {
                 let raw = match take_value("--user", inline_value, args, &mut index) {
@@ -384,6 +449,30 @@ where
                 "--target-age-hours and --_target-age-ns cannot both be specified".to_string(),
             );
         }
+        let strategy = match (target_free_bytes, pressure_threshold) {
+            (Some(free_bytes), Some(p_threshold)) => {
+                if target_age_hours.is_some() || target_age_ns.is_some() {
+                    return ParseOutcome::Error(
+                        "--_target-free-bytes cannot be combined with target-age flags".to_string(),
+                    );
+                }
+                CleanupStrategy::Pressure {
+                    target_free_bytes: free_bytes,
+                    threshold: p_threshold,
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return ParseOutcome::Error(
+                    "--_target-free-bytes and --_pressure-threshold must be specified together"
+                        .to_string(),
+                );
+            }
+            (None, None) => CleanupStrategy::AgeBased {
+                target_age: target_age_ns
+                    .or(target_age_hours)
+                    .unwrap_or(AgeDurationNs::DEFAULT_TARGET),
+            },
+        };
         let Some(worker_projects_dir) = projects_dir else {
             return ParseOutcome::Error("--_user-phase requires --projects-dir".to_string());
         };
@@ -397,15 +486,16 @@ where
                 Err(msg) => return ParseOutcome::Error(msg),
             },
         };
+        let resolved_watch_path =
+            watch_path.unwrap_or_else(|| worker_projects_dir.as_abs().clone());
         return ParseOutcome::Parsed(CliCommand::UserPhaseWorker(UserPhaseWorkerArgs {
             user: resolved_user,
             projects_dir: worker_projects_dir,
+            watch_path: resolved_watch_path,
             result_age: result_age_ns
                 .or(result_age_days)
                 .unwrap_or(AgeDurationNs::DEFAULT_RESULT),
-            target_age: target_age_ns
-                .or(target_age_hours)
-                .unwrap_or(AgeDurationNs::DEFAULT_TARGET),
+            strategy,
             nix_gc_age_days,
             mode,
             now_ns: worker_now_ns,
@@ -431,6 +521,7 @@ where
 
     ParseOutcome::Parsed(CliCommand::Orchestrator(OrchestratorArgs {
         threshold: threshold.unwrap_or(ThresholdPercent::DEFAULT),
+        target_free_gib: target_free_gib.unwrap_or(TargetFreeGib::ZERO),
         user: resolved_user,
         projects_dir,
         result_age: result_age_days.unwrap_or(AgeDurationNs::DEFAULT_RESULT),
@@ -494,6 +585,14 @@ fn parse_i128_arg(flag: &str, raw: &OsString) -> Result<i128, String> {
         .to_str()
         .ok_or_else(|| format!("invalid integer for {flag}"))?;
     text.parse::<i128>()
+        .map_err(|_| format!("invalid integer for {flag}: {text:?}"))
+}
+
+fn parse_u64_arg(flag: &str, raw: &OsString) -> Result<u64, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| format!("invalid integer for {flag}"))?;
+    text.parse::<u64>()
         .map_err(|_| format!("invalid integer for {flag}: {text:?}"))
 }
 

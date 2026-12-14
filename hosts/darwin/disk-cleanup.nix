@@ -1,21 +1,23 @@
-# Every-15-minute threshold-triggered cleanup for safe Nix and Rust artifacts on
+# Every-5-minute pressure-driven cleanup for safe Nix and Rust artifacts on
 # macOS (shared by macbook and work-macbook).
 #
 # Runs as a root launchd daemon so it can prune old nix-darwin system
 # generations under /nix/var/nix/profiles/system as well as run
 # nix-collect-garbage; everything under /Users/lorenzo and macOS notifications
-# run as `lorenzo`. Quiet when disk usage is below 85%; logs to
+# run as `lorenzo`. Quiet when free space is at or above 15%; logs to
 # /var/log/disk-cleanup.log and notifies via terminal-notifier when space is
 # freed.
 {
   config,
   lib,
   pkgs,
+  lune,
   ...
 }: let
   user = config.system.primaryUser;
   package = pkgs.callPackage ../../pkgs/disk-cleanup {
     nix = config.nix.package;
+    lunePackage = lune.packages.${pkgs.stdenv.hostPlatform.system}.luned;
   };
 in {
   launchd.daemons.disk-cleanup.serviceConfig = {
@@ -24,13 +26,8 @@ in {
       "--user"
       user
     ];
-    # Every 15 minutes; launchd coalesces missed runs when the Mac wakes from sleep.
-    StartCalendarInterval = [
-      {Minute = 2;}
-      {Minute = 17;}
-      {Minute = 32;}
-      {Minute = 47;}
-    ];
+    # Every 5 minutes; launchd coalesces missed runs when the Mac wakes from sleep.
+    StartInterval = 300;
     LowPriorityIO = true;
     LowPriorityBackgroundIO = true;
     Nice = 10;
