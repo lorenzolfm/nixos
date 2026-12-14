@@ -20,12 +20,12 @@ use crate::constants::{
     WATCH_PATHS_MAX,
 };
 use crate::git::{self, GitWorktree, RepoBranchState};
-use crate::lune::{self, ActiveLuneFlows};
+use crate::lune::{self, ActiveLuneFlows, LuneProtection};
 use crate::process;
 use crate::sys::{self, CargoTargetLocks, FilesystemStat};
 use crate::types::{
-    AbsPath, AgeDurationNs, BoundedErrors, CleanupStrategy, DiskPercent, EntryName, NonRootAbsPath,
-    SafeProjectsDir, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
+    AbsPath, AgeDurationNs, BoundedErrors, CleanupStrategy, DiskPercent, EntryName, MtimeCutoff,
+    NonRootAbsPath, SafeProjectsDir, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,10 +44,18 @@ impl DiskUsage {
 
     /// Project filesystem usage after reclaiming `freed_bytes` (used for dry-run
     /// target simulation and fallback when post-delete `statvfs` is unavailable).
+    ///
+    /// Clamps `freed_bytes` to `self.used_bytes` so simulated free space never
+    /// exceeds the filesystem's total usable capacity.
     pub fn simulate_freed(&self, freed_bytes: u64) -> Self {
-        let new_used = self.used_bytes.saturating_sub(freed_bytes);
-        let new_avail = self.available_bytes.saturating_add(freed_bytes);
+        let usable_before = self.usable_bytes();
+        let reclaimed = freed_bytes.min(self.used_bytes);
+        let new_used = self.used_bytes - reclaimed;
+        let new_avail = self.available_bytes.saturating_add(reclaimed);
         let usable = new_used.saturating_add(new_avail);
+        assert!(new_used <= self.used_bytes);
+        assert!(new_avail >= self.available_bytes);
+        assert_eq!(usable, usable_before);
         let used_percent = if usable == 0 {
             DiskPercent::FULL
         } else {
@@ -147,7 +155,22 @@ pub enum CleanupReason {
     Idle {
         scope_dir: NonRootAbsPath,
         mtime_latest_ns: i128,
+        cutoff_ns: i128,
     },
+}
+
+/// Largest least-recently-used eviction score (`size_bytes * idle_seconds.max(1)`).
+///
+/// Computes in `u128` so `u64 * u64` never overflows.
+fn compute_pressure_priority_score(
+    size_bytes: u64,
+    mtime_latest_ns: i128,
+    now_ns: TimestampNs,
+) -> u128 {
+    let idle_secs = now_ns
+        .age_since(mtime_latest_ns)
+        .div_euclid(NANOS_PER_SECOND_U128);
+    u128::from(size_bytes).saturating_mul(idle_secs.max(1))
 }
 
 impl CleanupReason {
@@ -183,13 +206,8 @@ pub struct TargetCandidate {
 
 impl TargetCandidate {
     /// Largest least-recently-used eviction score (`size_bytes * idle_seconds.max(1)`).
-    ///
-    /// Computes in `u128` so `u64 * u64` never overflows.
     pub fn pressure_priority_score(&self, now_ns: TimestampNs) -> u128 {
-        let idle_secs = now_ns
-            .age_since(self.reason.mtime_latest_ns())
-            .div_euclid(NANOS_PER_SECOND_U128);
-        u128::from(self.size_bytes).saturating_mul(idle_secs.max(1))
+        compute_pressure_priority_score(self.size_bytes, self.reason.mtime_latest_ns(), now_ns)
     }
 }
 
@@ -233,10 +251,7 @@ pub struct TmpCandidate {
 
 impl TmpCandidate {
     pub fn pressure_priority_score(&self, now_ns: TimestampNs) -> u128 {
-        let idle_secs = now_ns
-            .age_since(self.mtime_latest_ns)
-            .div_euclid(NANOS_PER_SECOND_U128);
-        u128::from(self.size_bytes).saturating_mul(idle_secs.max(1))
+        compute_pressure_priority_score(self.size_bytes, self.mtime_latest_ns, now_ns)
     }
 }
 
@@ -544,7 +559,7 @@ pub fn probe_cargo_target_locks(target_dir: &NonRootAbsPath) -> CargoTargetLocks
 /// caches where `node_modules/.vite/deps/` holds the cache itself).
 pub fn latest_artifact_mtime_ns(
     artifact_dir: &NonRootAbsPath,
-    cutoff_ns: i128,
+    cutoff: MtimeCutoff,
     depth_max: usize,
     skip_children: &[&str],
 ) -> TreeFreshness<i128> {
@@ -561,7 +576,7 @@ pub fn latest_artifact_mtime_ns(
         Err(err) => return TreeFreshness::Unreadable(err),
     };
     let mut newest_ns = root_stat.mtime_ns;
-    if newest_ns > cutoff_ns {
+    if cutoff.is_recent(newest_ns) {
         return TreeFreshness::Recent;
     }
 
@@ -610,7 +625,7 @@ pub fn latest_artifact_mtime_ns(
                 Err(err) => return TreeFreshness::Unreadable(err),
             }
         };
-        if entry_stat.mtime_ns > cutoff_ns {
+        if cutoff.is_recent(entry_stat.mtime_ns) {
             return TreeFreshness::Recent;
         }
         if entry_stat.mtime_ns > newest_ns {
@@ -642,7 +657,7 @@ pub fn latest_artifact_mtime_ns(
                         format!("refusing to cross mountpoint during target inspect: {entry_name}"),
                     ));
                 }
-                if opened_stat.mtime_ns > cutoff_ns {
+                if cutoff.is_recent(opened_stat.mtime_ns) {
                     return TreeFreshness::Recent;
                 }
                 if opened_stat.mtime_ns > newest_ns {
@@ -653,7 +668,10 @@ pub fn latest_artifact_mtime_ns(
         }
     }
 
-    assert!(newest_ns <= cutoff_ns, "returned mtime must satisfy cutoff");
+    assert!(
+        cutoff.accepts(newest_ns),
+        "returned mtime must satisfy cutoff"
+    );
     TreeFreshness::Stale(newest_ns)
 }
 
@@ -662,14 +680,17 @@ pub fn latest_artifact_mtime_ns(
 /// Opens the root and every subdirectory with `O_DIRECTORY | O_NOFOLLOW`, refuses
 /// mountpoint crossings, and distinguishes recent modifications from unreadable
 /// entries and walk depth/entry limits.
-pub fn inspect_tmp_tree(root: &NonRootAbsPath, cutoff_ns: i128) -> TreeFreshness<TmpTreeSummary> {
+pub fn inspect_tmp_tree(
+    root: &NonRootAbsPath,
+    cutoff: MtimeCutoff,
+) -> TreeFreshness<TmpTreeSummary> {
     let parent_abs = root.parent();
     let root_name = root.file_name();
     let (root_dir, root_stat) = match sys::open_dir_entry_nofollow(&parent_abs, &root_name) {
         Ok(opened) => opened,
         Err(err) => return TreeFreshness::Unreadable(err),
     };
-    inspect_open_tmp_tree(root_dir, root_stat, cutoff_ns)
+    inspect_open_tmp_tree(root_dir, root_stat, cutoff)
 }
 
 /// Inspect an already-opened `O_DIRECTORY | O_NOFOLLOW` directory stream without
@@ -677,10 +698,10 @@ pub fn inspect_tmp_tree(root: &NonRootAbsPath, cutoff_ns: i128) -> TreeFreshness
 pub fn inspect_open_tmp_tree(
     root_dir: sys::OpenDir,
     root_stat: sys::DirEntryStat,
-    cutoff_ns: i128,
+    cutoff: MtimeCutoff,
 ) -> TreeFreshness<TmpTreeSummary> {
     let mut newest_ns = root_stat.mtime_ns;
-    if newest_ns > cutoff_ns {
+    if cutoff.is_recent(newest_ns) {
         return TreeFreshness::Recent;
     }
 
@@ -730,7 +751,7 @@ pub fn inspect_open_tmp_tree(
                 Err(err) => return TreeFreshness::Unreadable(err),
             }
         };
-        if entry_stat.mtime_ns > cutoff_ns {
+        if cutoff.is_recent(entry_stat.mtime_ns) {
             return TreeFreshness::Recent;
         }
         if entry_stat.mtime_ns > newest_ns {
@@ -778,7 +799,7 @@ pub fn inspect_open_tmp_tree(
                     format!("refusing to cross mountpoint during inspect: {entry_name}"),
                 ));
             }
-            if opened_stat.mtime_ns > cutoff_ns {
+            if cutoff.is_recent(opened_stat.mtime_ns) {
                 return TreeFreshness::Recent;
             }
             if opened_stat.mtime_ns > newest_ns {
@@ -789,7 +810,7 @@ pub fn inspect_open_tmp_tree(
     }
 
     assert!(
-        newest_ns <= cutoff_ns,
+        cutoff.accepts(newest_ns),
         "returned tmp tree must satisfy cutoff"
     );
     TreeFreshness::Stale(TmpTreeSummary {
@@ -1172,7 +1193,7 @@ pub fn scan_projects_with_flows(
 
     if let ActiveLuneFlows::ProbeFailed(err) = active_flows {
         log(&format!(
-            "warning: lune flow list failed ({err}); failing closed and skipping worktree build artifacts"
+            "warning: lune flow list failed ({err}); failing closed and skipping build artifacts"
         ));
     }
 
@@ -1199,25 +1220,33 @@ pub fn scan_projects_with_flows(
             continue;
         };
 
-        // 2. Protect any worktree with a running `lune` flow (or fail closed if the
+        // 2. Protect any candidate with a running `lune` flow (or fail closed if the
         //    `lune flow list` probe failed while `luned` is running).
-        if pending.worktree.is_some() && matches!(active_flows, ActiveLuneFlows::ProbeFailed(_)) {
-            result.targets_skipped_active_count += 1;
-            log(&format!(
-                "skipped {label} (lune flow list unavailable): {}",
-                pending.path.display()
-            ));
-            continue;
-        }
         let canon_scope = fs::canonicalize(pending.scope_dir.as_path()).ok();
-        if let Some(badge) = active_flows.matching_badge(&pending.scope_dir, canon_scope.as_deref())
-        {
-            result.targets_skipped_active_count += 1;
-            log(&format!(
-                "skipped {label} (running lune flow: {badge}): {}",
-                pending.path.display()
-            ));
-            continue;
+        let canon_candidate = fs::canonicalize(pending.path.as_path()).ok();
+        match active_flows.protection_for(
+            &pending.scope_dir,
+            canon_scope.as_deref(),
+            Some(&pending.path),
+            canon_candidate.as_deref(),
+        ) {
+            LuneProtection::Clear => {}
+            LuneProtection::ActiveFlow(badge) => {
+                result.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} (running lune flow: {badge}): {}",
+                    pending.path.display()
+                ));
+                continue;
+            }
+            LuneProtection::ProbeUnavailable(_) => {
+                result.targets_skipped_active_count += 1;
+                log(&format!(
+                    "skipped {label} (lune flow list unavailable): {}",
+                    pending.path.display()
+                ));
+                continue;
+            }
         }
 
         // 3. Protect any worktree/project with an open editor, shell, or active process.
@@ -1260,30 +1289,47 @@ pub fn scan_projects_with_flows(
         if let Some(wt_path) = &pending.worktree
             && let Some((branch, head_oid)) = merged_clean_worktrees.get(wt_path)
         {
-            let mtime_latest_ns = match latest_artifact_mtime_ns(
+            match latest_artifact_mtime_ns(
                 &pending.path,
-                i128::MAX,
+                MtimeCutoff::Unbounded,
                 TARGET_MTIME_DEPTH_MAX,
                 pending.kind.skip_mtime_children(),
             ) {
-                TreeFreshness::Stale(ns) => ns,
-                _ => 0,
-            };
-            if result.target_candidates.len() < CANDIDATES_MAX {
-                let size_bytes = dir_disk_usage(&pending.path);
-                result.target_candidates.push(TargetCandidate {
-                    path: pending.path,
-                    kind: pending.kind,
-                    reason: CleanupReason::MergedWorktree {
-                        worktree: wt_path.clone(),
-                        branch: branch.clone(),
-                        head_oid: head_oid.clone(),
-                        mtime_latest_ns,
-                    },
-                    size_bytes,
-                });
-            } else {
-                warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                TreeFreshness::Stale(mtime_latest_ns) => {
+                    if result.target_candidates.len() < CANDIDATES_MAX {
+                        let size_bytes = dir_disk_usage(&pending.path);
+                        result.target_candidates.push(TargetCandidate {
+                            path: pending.path,
+                            kind: pending.kind,
+                            reason: CleanupReason::MergedWorktree {
+                                worktree: wt_path.clone(),
+                                branch: branch.clone(),
+                                head_oid: head_oid.clone(),
+                                mtime_latest_ns,
+                            },
+                            size_bytes,
+                        });
+                    } else {
+                        warn_candidates_limit_once(projects_dir, &mut candidates_limit_warned);
+                    }
+                }
+                TreeFreshness::Recent => {
+                    unreachable!("MtimeCutoff::Unbounded cannot report TreeFreshness::Recent")
+                }
+                TreeFreshness::Unreadable(err) => {
+                    result.targets_skipped_unreadable_count += 1;
+                    log(&format!(
+                        "warning: skipped {label} (unreadable): {} ({err})",
+                        pending.path.display()
+                    ));
+                }
+                TreeFreshness::LimitExceeded => {
+                    result.targets_skipped_unreadable_count += 1;
+                    log(&format!(
+                        "warning: skipped {label} (walk limit exceeded): {}",
+                        pending.path.display()
+                    ));
+                }
             }
             continue;
         }
@@ -1293,7 +1339,7 @@ pub fn scan_projects_with_flows(
             CleanupStrategy::Pressure { .. } => {
                 match latest_artifact_mtime_ns(
                     &pending.path,
-                    i128::MAX,
+                    MtimeCutoff::Unbounded,
                     TARGET_MTIME_DEPTH_MAX,
                     pending.kind.skip_mtime_children(),
                 ) {
@@ -1314,7 +1360,7 @@ pub fn scan_projects_with_flows(
                         }
                     }
                     TreeFreshness::Recent => {
-                        unreachable!("cutoff i128::MAX cannot report TreeFreshness::Recent")
+                        unreachable!("MtimeCutoff::Unbounded cannot report TreeFreshness::Recent")
                     }
                     TreeFreshness::Unreadable(err) => {
                         result.targets_skipped_unreadable_count += 1;
@@ -1336,7 +1382,7 @@ pub fn scan_projects_with_flows(
                 let target_mtime_max_ns = target_age.cutoff_before(config.now_ns);
                 match latest_artifact_mtime_ns(
                     &pending.path,
-                    target_mtime_max_ns,
+                    MtimeCutoff::AtMost(target_mtime_max_ns),
                     TARGET_MTIME_DEPTH_MAX,
                     pending.kind.skip_mtime_children(),
                 ) {
@@ -1349,6 +1395,7 @@ pub fn scan_projects_with_flows(
                                 reason: CleanupReason::Idle {
                                     scope_dir: pending.scope_dir,
                                     mtime_latest_ns,
+                                    cutoff_ns: target_mtime_max_ns,
                                 },
                                 size_bytes,
                             });
@@ -1528,10 +1575,16 @@ fn find_merged_clean_worktrees(
             && seen_wts.insert(wt_path.clone())
         {
             let canon_wt = fs::canonicalize(wt_path.as_path()).ok();
-            if active_flows
-                .matching_badge(wt_path, canon_wt.as_deref())
-                .is_none()
-            {
+            let canon_artifact = fs::canonicalize(artifact.path.as_path()).ok();
+            if matches!(
+                active_flows.protection_for(
+                    wt_path,
+                    canon_wt.as_deref(),
+                    Some(&artifact.path),
+                    canon_artifact.as_deref(),
+                ),
+                LuneProtection::Clear
+            ) {
                 candidate_wts.push(wt_path.clone());
             }
         }
@@ -1588,11 +1641,11 @@ pub fn scan_stale_nix_tmp_dirs(
         return result;
     }
 
-    let nix_cutoff_ns = tmp_age.cutoff_before(now_ns);
-    let mutants_cutoff_ns = if pressure_mode {
-        i128::MAX
+    let nix_cutoff = MtimeCutoff::AtMost(tmp_age.cutoff_before(now_ns));
+    let mutants_cutoff = if pressure_mode {
+        MtimeCutoff::Unbounded
     } else {
-        mutants_tmp_age.cutoff_before(now_ns)
+        MtimeCutoff::AtMost(mutants_tmp_age.cutoff_before(now_ns))
     };
 
     let read_dir = match fs::read_dir(tmp_dir.as_path()) {
@@ -1664,7 +1717,7 @@ pub fn scan_stale_nix_tmp_dirs(
                     tmp_dir,
                     entry_path,
                     TmpDirKind::Nix,
-                    nix_cutoff_ns,
+                    nix_cutoff,
                     &mut result,
                     &mut candidates_limit_warned,
                 );
@@ -1699,7 +1752,7 @@ pub fn scan_stale_nix_tmp_dirs(
                         tmp_dir,
                         entry_path,
                         TmpDirKind::Mutants,
-                        mutants_cutoff_ns,
+                        mutants_cutoff,
                         &mut result,
                         &mut candidates_limit_warned,
                     );
@@ -1739,11 +1792,11 @@ fn inspect_and_collect_tmp_dir(
     tmp_dir: &NonRootAbsPath,
     entry_path: NonRootAbsPath,
     kind: TmpDirKind,
-    cutoff_ns: i128,
+    cutoff: MtimeCutoff,
     result: &mut TmpScanResult,
     candidates_limit_warned: &mut bool,
 ) {
-    match inspect_tmp_tree(&entry_path, cutoff_ns) {
+    match inspect_tmp_tree(&entry_path, cutoff) {
         TreeFreshness::Stale(tree) => {
             if result.stale_dirs.len() < CANDIDATES_MAX {
                 result.stale_dirs.push(TmpCandidate {

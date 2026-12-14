@@ -65,6 +65,17 @@ const INACTIVE_FLOW_BADGES: &[&str] = &[
     "merge failed",
 ];
 
+/// Protection verdict for a candidate path against `ActiveLuneFlows`.
+///
+/// Separating `Clear`, `ActiveFlow`, and `ProbeUnavailable` forces every caller
+/// to handle probe failures exhaustively instead of treating them as "no active flow".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LuneProtection<'a> {
+    Clear,
+    ActiveFlow(&'a str),
+    ProbeUnavailable(&'a str),
+}
+
 /// Outcome of probing `lune flow list` for currently running flows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveLuneFlows {
@@ -78,28 +89,39 @@ pub enum ActiveLuneFlows {
 }
 
 impl ActiveLuneFlows {
-    /// Return the active flow badge if `candidate` (or its canonicalized path) lies
-    /// at or inside any worktree with a running `lune` flow.
-    pub fn matching_badge(
+    /// Evaluate whether `scope_dir` or `candidate_path` (or their canonicalized paths)
+    /// is protected by an active `lune` flow, or whether the probe itself failed.
+    pub fn protection_for(
         &self,
-        candidate: &NonRootAbsPath,
+        scope_dir: &NonRootAbsPath,
+        canon_scope: Option<&Path>,
+        candidate_path: Option<&NonRootAbsPath>,
         canon_candidate: Option<&Path>,
-    ) -> Option<&str> {
-        let Self::Active(active_map) = self else {
-            return None;
-        };
-        let raw_path = candidate.as_path();
-        for (flow_root, badge) in active_map {
-            if raw_path == flow_root.as_path() || raw_path.starts_with(flow_root.as_path()) {
-                return Some(badge.as_str());
-            }
-            if let Some(canon) = canon_candidate
-                && (canon == flow_root.as_path() || canon.starts_with(flow_root.as_path()))
-            {
-                return Some(badge.as_str());
+    ) -> LuneProtection<'_> {
+        match self {
+            Self::NoDaemon => LuneProtection::Clear,
+            Self::ProbeFailed(err) => LuneProtection::ProbeUnavailable(err.as_str()),
+            Self::Active(active_map) => {
+                assert!(active_map.len() <= LUNE_FLOWS_MAX);
+                let paths: [Option<&Path>; 4] = [
+                    Some(scope_dir.as_path()),
+                    canon_scope,
+                    candidate_path.map(NonRootAbsPath::as_path),
+                    canon_candidate,
+                ];
+                for (flow_root, badge) in active_map {
+                    let root = flow_root.as_path();
+                    for maybe_path in paths {
+                        if let Some(path) = maybe_path
+                            && (path == root || path.starts_with(root))
+                        {
+                            return LuneProtection::ActiveFlow(badge.as_str());
+                        }
+                    }
+                }
+                LuneProtection::Clear
             }
         }
-        None
     }
 }
 
@@ -232,18 +254,28 @@ pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, Strin
             continue;
         }
 
-        if active.len() >= LUNE_FLOWS_MAX {
+        let raw_buf = worktree.as_path().to_path_buf();
+        let canon_opt = fs::canonicalize(&raw_buf)
+            .ok()
+            .filter(|canon| canon != &raw_buf);
+
+        let mut new_entries_count: usize = 0;
+        if !active.contains_key(&raw_buf) {
+            new_entries_count += 1;
+        }
+        if let Some(ref canon) = canon_opt
+            && !active.contains_key(canon)
+        {
+            new_entries_count += 1;
+        }
+        if active.len().saturating_add(new_entries_count) > LUNE_FLOWS_MAX {
             return Err(format!(
                 "lune flow list exceeded {LUNE_FLOWS_MAX} active flows limit"
             ));
         }
 
-        let raw_buf = worktree.as_path().to_path_buf();
         let badge_owned = badge.to_string();
-        if let Ok(canon) = fs::canonicalize(&raw_buf)
-            && canon != raw_buf
-            && active.len() < LUNE_FLOWS_MAX
-        {
+        if let Some(canon) = canon_opt {
             active.insert(canon, badge_owned.clone());
         }
         active.insert(raw_buf, badge_owned);

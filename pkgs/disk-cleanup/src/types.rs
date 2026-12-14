@@ -49,6 +49,28 @@ pub enum CleanupStrategy {
     },
 }
 
+/// Recency cutoff for filesystem tree inspection, eliminating `i128::MAX` sentinels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtimeCutoff {
+    /// No age restriction (pressure mode or merged worktrees): every mtime is eligible.
+    Unbounded,
+    /// Every inspected entry must have `mtime_ns <= max_ns` to be considered stale.
+    AtMost(i128),
+}
+
+impl MtimeCutoff {
+    pub const fn is_recent(self, mtime_ns: i128) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::AtMost(max_ns) => mtime_ns > max_ns,
+        }
+    }
+
+    pub const fn accepts(self, mtime_ns: i128) -> bool {
+        !self.is_recent(mtime_ns)
+    }
+}
+
 /// Highest error severity encountered during a cleanup run.
 ///
 /// Distinguishes clean runs, partial failures (some candidates or one phase

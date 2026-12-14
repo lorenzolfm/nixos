@@ -7,14 +7,14 @@ if status is-interactive
         test -d "$repo"; or return
 
         set -l head_rev (git --no-optional-locks -C "$repo" rev-parse --verify --quiet HEAD 2>/dev/null)
-        test (string length -- "$head_rev") -eq 40; or return
+        string match -qr '^[0-9a-f]{40}$' -- "$head_rev"; or return
 
         set -l running_rev ""
         if test -r /etc/nixos-revision
             set running_rev (string replace -r -- '-dirty$' '' (string trim (cat /etc/nixos-revision 2>/dev/null)))
         end
 
-        if test (string length -- "$running_rev") -eq 40
+        if string match -qr '^[0-9a-f]{40}$' -- "$running_rev"
             if test "$running_rev" = "$head_rev"
                 return
             end
@@ -35,7 +35,9 @@ if status is-interactive
             # Fallback for generations built before /etc/nixos-revision existed.
             set -l sys_mtime (stat -c %Y /run/current-system 2>/dev/null; or stat -f %m /run/current-system 2>/dev/null)
             set -l head_time (git --no-optional-locks -C "$repo" log -1 --format=%ct "$head_rev" 2>/dev/null)
-            if test -n "$sys_mtime" -a -n "$head_time" -a "$head_time" -gt "$sys_mtime"
+            if string match -qr '^[0-9]+$' -- "$sys_mtime"
+                and string match -qr '^[0-9]+$' -- "$head_time"
+                and test "$sys_mtime" -gt 0 -a "$head_time" -gt "$sys_mtime"
                 set -l short_head (string sub -l 7 -- "$head_rev")
                 set -l subject (git --no-optional-locks -C "$repo" log -1 --format=%s "$head_rev" 2>/dev/null)
                 set_color yellow

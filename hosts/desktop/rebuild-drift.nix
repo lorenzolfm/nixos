@@ -23,7 +23,10 @@
     text = ''
       repo=${lib.escapeShellArg repo}
       remote_url=${lib.escapeShellArg remoteUrl}
-      state_file="''${XDG_RUNTIME_DIR:-/tmp}/nixos-drift-last-notified"
+      state_file=""
+      if [ -n "''${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ]; then
+        state_file="$XDG_RUNTIME_DIR/nixos-drift-last-notified"
+      fi
 
       if [ ! -d "$repo" ]; then
         exit 0
@@ -55,7 +58,9 @@
 
       target_rev="$local_rev"
       target_label="main"
-      if [ -n "$remote_rev" ] && [ "$remote_rev" != "$local_rev" ]; then
+      if [ -n "$remote_rev" ] \
+        && [ "$remote_rev" != "$local_rev" ] \
+        && ! git --no-optional-locks -C "$repo" merge-base --is-ancestor "$remote_rev" "$local_rev" 2>/dev/null; then
         target_rev="$remote_rev"
         target_label="origin/main"
       fi
@@ -79,30 +84,40 @@
         fi
       else
         # Fallback for generations built before /etc/nixos-revision existed.
-        sys_mtime="$(stat -c %Y /run/current-system 2>/dev/null || echo 0)"
-        head_time="$(git --no-optional-locks -C "$repo" log -1 --format=%ct "$local_rev" 2>/dev/null || echo 0)"
-        if [ "$head_time" -gt "$sys_mtime" ]; then
+        if [ "$target_label" = "origin/main" ]; then
           behind=1
-          short_local="''${local_rev:0:7}"
-          subject="$(git --no-optional-locks -C "$repo" log -1 --format=%s "$local_rev" 2>/dev/null || true)"
-          summary="Running NixOS generation predates main ($short_local: $subject). Run 'rebuild'."
+          short_target="''${target_rev:0:7}"
+          summary="Running NixOS generation predates origin/main ($short_target). Pull main and run 'rebuild'."
+        else
+          sys_mtime="$(stat -c %Y /run/current-system 2>/dev/null || true)"
+          head_time="$(git --no-optional-locks -C "$repo" log -1 --format=%ct "$local_rev" 2>/dev/null || true)"
+          if [[ "$sys_mtime" =~ ^[0-9]+$ ]] && [[ "$head_time" =~ ^[0-9]+$ ]] && [ "$sys_mtime" -gt 0 ] && [ "$head_time" -gt "$sys_mtime" ]; then
+            behind=1
+            short_local="''${local_rev:0:7}"
+            subject="$(git --no-optional-locks -C "$repo" log -1 --format=%s "$local_rev" 2>/dev/null || true)"
+            summary="Running NixOS generation predates main ($short_local: $subject). Run 'rebuild'."
+          fi
         fi
       fi
 
       if [ "$behind" -eq 0 ]; then
-        rm -f "$state_file"
+        if [ -n "$state_file" ]; then
+          rm -f "$state_file"
+        fi
         exit 0
       fi
 
       printf 'nixos-drift-check: %s\n' "$summary" >&2
 
-      last_notified=""
-      if [ -r "$state_file" ]; then
-        last_notified="$(cat "$state_file" 2>/dev/null || true)"
-      fi
-      if [ "$last_notified" != "$target_rev" ]; then
-        if notify-send --app-name=nixos-drift-check "NixOS rebuild needed" "$summary" 2>/dev/null; then
-          printf '%s\n' "$target_rev" >"$state_file"
+      if [ -n "$state_file" ]; then
+        last_notified=""
+        if [ -r "$state_file" ]; then
+          last_notified="$(cat "$state_file" 2>/dev/null || true)"
+        fi
+        if [ "$last_notified" != "$target_rev" ]; then
+          if timeout 5 notify-send --app-name=nixos-drift-check "NixOS rebuild needed" "$summary" 2>/dev/null; then
+            printf '%s\n' "$target_rev" >"$state_file"
+          fi
         fi
       fi
     '';

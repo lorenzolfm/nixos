@@ -2018,6 +2018,9 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
     let mut busy: HashSet<usize> = HashSet::new();
     let self_pid = std::process::id();
     let self_exe = fs::read_link("/proc/self/exe").ok();
+    let self_exe_clean = self_exe
+        .as_ref()
+        .map(|path| strip_deleted_suffix(path.as_os_str()));
     let proc_entries = fs::read_dir("/proc")?;
 
     let mut pids_seen_count: usize = 0;
@@ -2047,10 +2050,7 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
             let exe_clean = strip_deleted_suffix(exe.as_os_str());
             // Skip mid-fork children before `execve` (which temporarily share our
             // executable and `O_CLOEXEC` descriptors) and any sibling `disk-cleanup`.
-            if self_exe
-                .as_deref()
-                .is_some_and(|own_exe| exe_clean == own_exe)
-            {
+            if self_exe_clean.is_some_and(|own_exe| exe_clean == own_exe) {
                 continue;
             }
             mark_matching_targets(exe_clean, targets, &mut busy);

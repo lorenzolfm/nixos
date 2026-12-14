@@ -96,7 +96,7 @@ pub const PROC_FDS_PER_PID_MAX: usize = 16_384;
 pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
 
 // Wall-clock deadlines (seconds). TOTAL_RUN_TIMEOUT_SECONDS fits inside
-// Linux's 1h systemd TimeoutStartSec; overlapping 15-minute runs contend on
+// Linux's 1h systemd TimeoutStartSec; overlapping 5-minute runs contend on
 // the advisory lock and exit quietly.
 pub const TOTAL_RUN_TIMEOUT_SECONDS: u64 = 3300;
 pub const USER_PHASE_TIMEOUT_SECONDS: u64 = 1800;

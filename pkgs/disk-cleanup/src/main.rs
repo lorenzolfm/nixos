@@ -297,15 +297,23 @@ fn run_cleanup_orchestrator(
             let current = if args.mode.is_dry_run() {
                 before.simulate_freed(user_freed_bytes)
             } else {
-                stat_filesystem(&before.path)
-                    .unwrap_or_else(|_| before.simulate_freed(user_freed_bytes))
+                match stat_filesystem(&before.path) {
+                    Ok(usage) => usage,
+                    Err(err) => {
+                        log(&format!(
+                            "warning: post-project statvfs failed for {}: {err}",
+                            before.path.display()
+                        ));
+                        before.simulate_freed(user_freed_bytes)
+                    }
+                }
             };
             if is_free_space_target_met(&current, threshold, target_free_bytes) {
                 log(&format!(
-                    "free-space target reached after project cleanup ({} free, {}% used >= {} target); skipping /tmp cleanup and Nix GC",
+                    "free-space target reached after project cleanup ({} free >= {} target, {}% used); skipping /tmp cleanup and Nix GC",
                     format_bytes(current.available_bytes),
-                    current.used_percent,
                     format_bytes(target_free_bytes),
+                    current.used_percent,
                 ));
                 true
             } else {
@@ -321,6 +329,11 @@ fn run_cleanup_orchestrator(
     } else {
         Some(privilege.target_uid())
     };
+    let prior_simulated_freed_bytes = if args.mode.is_dry_run() {
+        user_freed_bytes
+    } else {
+        0
+    };
     let tmp_stats = if cfg!(target_os = "linux") && !pressure_met_after_phase1 {
         clean_nix_tmp_dirs(
             &args.tmp_dir,
@@ -331,6 +344,7 @@ fn run_cleanup_orchestrator(
             args.mode,
             now_ns,
             owner_filter_uid,
+            prior_simulated_freed_bytes,
         )
     } else {
         TmpCleanupStats::default()
@@ -349,15 +363,23 @@ fn run_cleanup_orchestrator(
                 let current = if args.mode.is_dry_run() {
                     before.simulate_freed(cumulative_freed)
                 } else {
-                    stat_filesystem(&before.path)
-                        .unwrap_or_else(|_| before.simulate_freed(cumulative_freed))
+                    match stat_filesystem(&before.path) {
+                        Ok(usage) => usage,
+                        Err(err) => {
+                            log(&format!(
+                                "warning: post-/tmp statvfs failed for {}: {err}",
+                                before.path.display()
+                            ));
+                            before.simulate_freed(cumulative_freed)
+                        }
+                    }
                 };
                 if is_free_space_target_met(&current, threshold, target_free_bytes) {
                     log(&format!(
-                        "free-space target reached after /tmp cleanup ({} free, {}% used >= {} target); skipping Nix GC",
+                        "free-space target reached after /tmp cleanup ({} free >= {} target, {}% used); skipping Nix GC",
                         format_bytes(current.available_bytes),
-                        current.used_percent,
                         format_bytes(target_free_bytes),
+                        current.used_percent,
                     ));
                     true
                 } else {
