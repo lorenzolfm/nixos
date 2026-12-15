@@ -62,6 +62,8 @@
   environment = {
     systemPackages = with pkgs; [
       aerospace
+      # The Codex desktop app, which OpenAI merged into ChatGPT's.
+      chatgpt
       pinentry_mac
       raycast
       terminal-notifier
@@ -117,9 +119,7 @@
     onActivation.cleanup = "uninstall";
     # telegram: the native macOS app; nixpkgs has only Telegram Desktop.
     # signal, whatsapp: nixpkgs is behind the casks, so they would be downgrades.
-    # chatgpt: the Codex desktop app, which the discontinued codex-app cask
-    # became.
-    casks = ["chatgpt" "signal" "telegram" "whatsapp"];
+    casks = ["signal" "telegram" "whatsapp"];
   };
 
   # Not homebrew.masApps: with any entry there, onActivation.cleanup uninstalls
