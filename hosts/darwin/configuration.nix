@@ -62,7 +62,6 @@
   environment = {
     systemPackages = with pkgs; [
       aerospace
-      # The Codex desktop app, which OpenAI merged into ChatGPT's.
       chatgpt
       pinentry_mac
       raycast
