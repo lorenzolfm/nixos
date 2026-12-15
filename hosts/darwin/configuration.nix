@@ -62,6 +62,7 @@
   environment = {
     systemPackages = with pkgs; [
       aerospace
+      chatgpt
       pinentry_mac
       raycast
       terminal-notifier
