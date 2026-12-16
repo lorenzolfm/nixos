@@ -2893,6 +2893,40 @@ fn lune_flow_list_accepts_github_quota_with_and_without_reset_times() {
 }
 
 #[test]
+fn lune_flow_list_preserves_full_badges_with_and_without_an_agent() {
+    for agent in ["", "agy  ", "claude  ", "codex  ", "pi  ", "unknown  "] {
+        let sample = format!(
+            "/projects/running  default (interactive)  {agent}1/3 review  paused\n\
+             /projects/future  default (unattended)  {agent}new status (CI)  merged\n\
+             /projects/paused  default (unattended)  {agent}GitHub rate limit\n"
+        );
+        let active = parse_lune_flow_list(&sample).expect("parse full badges");
+        assert_eq!(
+            active
+                .get(Path::new("/projects/running"))
+                .map(String::as_str),
+            Some("1/3 review  paused")
+        );
+        assert_eq!(
+            active
+                .get(Path::new("/projects/future"))
+                .map(String::as_str),
+            Some("new status (CI)  merged")
+        );
+        assert!(!active.contains_key(Path::new("/projects/paused")));
+    }
+}
+
+#[test]
+fn lune_flow_list_rejects_an_unresolved_worktree_among_mapped_paths() {
+    let sample = "flows: default\n\
+                  /projects/done  default (unattended)  codex  merged\n\
+                  worktree 0123456789abcdef  default (unattended)  codex  3/3 CI\n";
+    let error = parse_lune_flow_list(sample).expect_err("one missing path invalidates the probe");
+    assert!(error.contains("0123456789abcdef"), "{error}");
+}
+
+#[test]
 fn lune_probe_fails_closed_when_lune_cannot_load_worktree_paths() {
     let fixture = TestFixture::new("lune-no-paths");
     let lune = fixture.root.as_path().join("lune");
@@ -2916,9 +2950,15 @@ fn lune_flow_list_rejects_broken_absolute_rows_even_after_unknown_headers() {
         "/projects/broken",
         "/projects/broken  only-two-cols",
         "/projects/broken    1/3 implement",
+        "/projects/broken    codex  1/3 implement",
+        "/projects/broken  path  default (unattended)  codex  1/3 implement",
+        "/projects/broken  path (copy)  default (unattended)  codex  1/3 implement",
+        "/projects/broken   default (unattended)  1/3 implement",
+        "/projects/broken  default (unattended)    paused",
         "/projects/broken  default (unattended)  ",
         "/projects/broken  default (unattended)  \t",
         "/projects/broken  default (unattended)  codex  ",
+        "/projects/broken  default (unattended)  future-agent  ",
     ] {
         let sample = format!("future: new header\n{row}\n");
         let error = parse_lune_flow_list(&sample).expect_err("a broken row must fail closed");
@@ -3015,7 +3055,7 @@ flows: default
             .is_empty()
     );
 
-    // Only absolute paths start flow summaries, even if a header has several columns.
+    // Unrecognized headers may have several columns.
     assert!(
         parse_lune_flow_list("relative/path  default (unattended)  1/3 implement\n")
             .expect("ignore non-absolute line")
