@@ -41,6 +41,11 @@ pub const FRONTEND_CACHE_REL_PATHS: &[&str] = &[
     "frontend/node_modules/.vite",
     "node_modules/.vite",
 ];
+/// Fixed relative paths under a project/worktree root, besides the root itself, where `dev`
+/// runs and so names a test database after.
+pub const TEST_DATABASE_FOLDER_REL_PATHS: &[&str] = &["backend"];
+/// Lock file `dev test` and `dev test-stop` `flock` in a test database's directory.
+pub const TEST_DATABASE_LOCK_NAME: &str = "lock";
 /// Disk usage percentage above which the non-merged idle threshold drops from 24h to 2h.
 pub const HIGH_USAGE_THRESHOLD_PERCENT: u8 = 90;
 
@@ -100,6 +105,10 @@ pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
 // the advisory lock and exit quietly.
 pub const TOTAL_RUN_TIMEOUT_SECONDS: u64 = 3300;
 pub const USER_PHASE_TIMEOUT_SECONDS: u64 = 1800;
+pub const TEST_DATABASES_PHASE_TIMEOUT_SECONDS: u64 = 600;
+/// What `dev test-stop` gives `pg_ctl stop`.
+pub const PG_CTL_STOP_TIMEOUT_SECONDS: u64 = 30;
+pub const TEST_DATABASE_STOP_TIMEOUT_SECONDS: u64 = 40;
 pub const NIX_ENV_TIMEOUT_SECONDS: u64 = 600;
 pub const NIX_GC_TIMEOUT_SECONDS: u64 = 3000;
 pub const NOTIFY_TIMEOUT_SECONDS: u64 = 15;
@@ -168,6 +177,9 @@ const _: () = assert!(AGE_HOURS_MAX == AGE_DAYS_MAX * 24);
 const _: () = assert!(NOTIFY_FREED_BYTES_MIN > 0);
 const _: () = assert!(NIX_GC_TIMEOUT_SECONDS < TOTAL_RUN_TIMEOUT_SECONDS);
 const _: () = assert!(USER_PHASE_TIMEOUT_SECONDS < TOTAL_RUN_TIMEOUT_SECONDS);
+const _: () = assert!(TEST_DATABASES_PHASE_TIMEOUT_SECONDS < TOTAL_RUN_TIMEOUT_SECONDS);
+const _: () = assert!(TEST_DATABASE_STOP_TIMEOUT_SECONDS < TEST_DATABASES_PHASE_TIMEOUT_SECONDS);
+const _: () = assert!(PG_CTL_STOP_TIMEOUT_SECONDS < TEST_DATABASE_STOP_TIMEOUT_SECONDS);
 const _: () = assert!(NIX_ENV_TIMEOUT_SECONDS < USER_PHASE_TIMEOUT_SECONDS);
 const _: () = assert!(CACHEDIR_TAG_SIGNATURE_BYTES.len() == 43);
 const _: () = assert!(PASSWD_BUFFER_BYTES_INITIAL <= PASSWD_BUFFER_BYTES_MAX);

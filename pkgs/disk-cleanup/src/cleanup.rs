@@ -1,4 +1,4 @@
-//! Phase execution (user phase, `/tmp/nix-*`, Nix GC), notifications, and formatting.
+//! Phase execution (test databases, user phase, `/tmp/nix-*`, Nix GC), notifications, and formatting.
 
 use std::env;
 use std::ffi::OsString;
@@ -11,7 +11,7 @@ use crate::constants::{
     NANOS_PER_SECOND_U128, NIX_ENV_LOG_LINES_MAX, NIX_ENV_TIMEOUT_SECONDS, NOTIFY_FREED_BYTES_MIN,
     NOTIFY_TIMEOUT_SECONDS, SECONDS_PER_DAY, SECONDS_PER_HOUR, SUBPROCESS_LINE_BYTES_MAX,
     SUBPROCESS_OUTPUT_BYTES_MAX, SUBPROCESS_STDERR_BYTES_MAX, TARGET_MTIME_DEPTH_MAX,
-    USER_PHASE_TIMEOUT_SECONDS, USER_PROFILES_MAX,
+    TEST_DATABASES_PHASE_TIMEOUT_SECONDS, USER_PHASE_TIMEOUT_SECONDS, USER_PROFILES_MAX,
 };
 use crate::git;
 use crate::ipc::{self, UserPhaseStats};
@@ -28,8 +28,10 @@ use crate::scan::{
     scan_stale_nix_tmp_dirs, stat_filesystem, user_nix_profiles,
 };
 use crate::sys::{
-    self, CargoTargetLocks, ExecutionPrivilege, OpenedRmtreeDir, UnlinkStaleLinkOutcome,
+    self, CargoTargetLocks, ExecutionPrivilege, NonRootPasswdEntry, OpenedRmtreeDir,
+    UnlinkStaleLinkOutcome,
 };
+use crate::testdb;
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent,
     EmergencyFloor, MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch, RunErrorSeverity,
@@ -441,15 +443,6 @@ pub fn run_user_phase(
         return stats;
     };
 
-    let current_exe = match env::current_exe().and_then(|p| AbsPath::from_absolute(&p)) {
-        Ok(path) => path,
-        Err(err) => {
-            let mut stats = UserPhaseStats::new(config.mode);
-            stats.record_phase_error(format!("user phase failed to locate executable: {err}"));
-            return stats;
-        }
-    };
-
     let mut args: Vec<OsString> = vec![
         OsString::from("--_user-phase"),
         OsString::from("--user"),
@@ -488,6 +481,64 @@ pub fn run_user_phase(
     if config.mode.is_dry_run() {
         args.push(OsString::from("--dry-run"));
     }
+
+    let outcome = match run_worker(target, args, timeout) {
+        Ok(outcome) => outcome,
+        Err(message) => {
+            let mut stats = UserPhaseStats::new(config.mode);
+            stats.record_phase_error(format!("user phase {message}"));
+            return stats;
+        }
+    };
+
+    match outcome {
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            stdout: StdoutCapture::Complete { text, .. },
+            ..
+        } => match ipc::parse_user_phase_stats_json(&text, config.mode) {
+            Ok(stats) => stats,
+            Err(err) => {
+                let mut stats = UserPhaseStats::new(config.mode);
+                stats.record_phase_error(format!("failed to parse user phase output: {err}"));
+                stats
+            }
+        },
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            stdout: StdoutCapture::Truncated { .. },
+            ..
+        } => {
+            let mut stats = UserPhaseStats::new(config.mode);
+            stats.record_phase_error("user phase IPC output exceeded byte limit");
+            stats
+        }
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            stdout: StdoutCapture::NotCaptured { .. },
+            ..
+        } => unreachable!("run_user_phase requested StdoutConfig::Capture"),
+        other => {
+            let detail = other
+                .failure_detail()
+                .expect("non-success CommandOutcome always has failure_detail");
+            let mut stats = UserPhaseStats::new(config.mode);
+            stats.record_phase_error(format!("user phase failed: {detail}"));
+            stats
+        }
+    }
+}
+
+/// Run this executable as `target` with a worker's `args`, capturing its stdout and letting
+/// it log to stderr. `Err` says why it never started.
+fn run_worker(
+    target: &NonRootPasswdEntry,
+    args: Vec<OsString>,
+    timeout: Duration,
+) -> Result<CommandOutcome, String> {
+    let current_exe = env::current_exe()
+        .and_then(|path| AbsPath::from_absolute(&path))
+        .map_err(|err| format!("failed to locate executable: {err}"))?;
 
     let mut env_pairs: Vec<(OsString, OsString)> = vec![
         (
@@ -537,14 +588,8 @@ pub fn run_user_phase(
             vec![target.gid]
         }
     };
-    let privilege_drop = match PrivilegeDrop::for_target(target, extra_groups) {
-        Ok(drop_cfg) => drop_cfg,
-        Err(err) => {
-            let mut stats = UserPhaseStats::new(config.mode);
-            stats.record_phase_error(format!("user phase privilege drop setup failed: {err}"));
-            return stats;
-        }
-    };
+    let privilege_drop = PrivilegeDrop::for_target(target, extra_groups)
+        .map_err(|err| format!("privilege drop setup failed: {err}"))?;
 
     let options = CommandOptions {
         program: current_exe.as_os_str().to_os_string(),
@@ -555,50 +600,68 @@ pub fn run_user_phase(
         stream_lines_max: DEAD_PATHS_STREAM_LINES_MAX,
     };
 
-    let outcome = process::run_command_streaming::<fn(&str), fn(&str)>(
+    Ok(process::run_command_streaming::<fn(&str), fn(&str)>(
         &options,
         StdoutConfig::Capture {
             bytes_max: IPC_STDOUT_BYTES_MAX,
             on_line: None,
         },
         StderrConfig::Inherit,
-    );
+    ))
+}
 
-    match outcome {
-        CommandOutcome::Completed {
-            exit: ProcessExit::Success,
-            stdout: StdoutCapture::Complete { text, .. },
-            ..
-        } => match ipc::parse_user_phase_stats_json(&text, config.mode) {
-            Ok(stats) => stats,
-            Err(err) => {
-                let mut stats = UserPhaseStats::new(config.mode);
-                stats.record_phase_error(format!("failed to parse user phase output: {err}"));
-                stats
-            }
-        },
-        CommandOutcome::Completed {
-            exit: ProcessExit::Success,
-            stdout: StdoutCapture::Truncated { .. },
-            ..
-        } => {
-            let mut stats = UserPhaseStats::new(config.mode);
-            stats.record_phase_error("user phase IPC output exceeded byte limit");
-            stats
-        }
-        CommandOutcome::Completed {
-            exit: ProcessExit::Success,
-            stdout: StdoutCapture::NotCaptured { .. },
-            ..
-        } => unreachable!("run_user_phase requested StdoutConfig::Capture"),
-        other => {
-            let detail = other
-                .failure_detail()
-                .expect("non-success CommandOutcome always has failure_detail");
-            let mut stats = UserPhaseStats::new(config.mode);
-            stats.record_phase_error(format!("user phase failed: {detail}"));
-            stats
-        }
+/// Remove the test databases of finished worktrees, as the user that owns them.
+///
+/// Logs its own results and errors: nothing in them decides what the disk cleanup does.
+pub fn run_test_databases_phase(
+    privilege: &ExecutionPrivilege,
+    projects_dir: &SafeProjectsDir,
+    shm_dir: &NonRootAbsPath,
+    mode: CleanupMode,
+    deadline: Instant,
+) {
+    let cap = Duration::from_secs(TEST_DATABASES_PHASE_TIMEOUT_SECONDS);
+    let Some(timeout) = remaining_budget(deadline, cap) else {
+        log("error: test database cleanup skipped: total run timeout exhausted");
+        return;
+    };
+    let Some(target) = privilege.drop_target() else {
+        let phase_deadline = Instant::now() + timeout;
+        let stats = testdb::clean_test_databases(shm_dir, projects_dir, mode, phase_deadline);
+        log_errors(&stats.errors);
+        return;
+    };
+
+    let mut args = vec![
+        OsString::from("--_test-databases"),
+        OsString::from("--user"),
+        OsString::from(target.name.as_str()),
+        OsString::from("--projects-dir"),
+        projects_dir.as_os_str().to_os_string(),
+        OsString::from("--shm-dir"),
+        shm_dir.as_os_str().to_os_string(),
+    ];
+    if mode.is_dry_run() {
+        args.push(OsString::from("--dry-run"));
+    }
+    let failure = match run_worker(target, args, timeout) {
+        Ok(outcome) => outcome.failure_detail(),
+        Err(message) => Some(message),
+    };
+    if let Some(detail) = failure {
+        log(&format!("error: test database cleanup failed: {detail}"));
+    }
+}
+
+pub fn log_errors(errors: &BoundedErrors) {
+    for error_text in errors.iter() {
+        log(&format!("error: {error_text}"));
+    }
+    if errors.dropped_count() > 0 {
+        log(&format!(
+            "warning: {} additional error(s) omitted after reaching cap",
+            errors.dropped_count()
+        ));
     }
 }
 

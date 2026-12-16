@@ -7,6 +7,7 @@
   nix,
   lunePackage ? null,
   libnotify,
+  postgresql,
   terminal-notifier,
 }:
 # Pressure-driven cleanup for safe Nix and Rust artifacts. Packaged with its own
@@ -42,9 +43,12 @@ in
       makeWrapper
     ];
 
-    nativeCheckInputs = [
-      git
-    ];
+    # The test database tests, which are Linux only, run real servers.
+    nativeCheckInputs =
+      [
+        git
+      ]
+      ++ lib.optional stdenv.hostPlatform.isLinux postgresql;
 
     postInstall = ''
       wrapProgram $out/bin/disk-cleanup \

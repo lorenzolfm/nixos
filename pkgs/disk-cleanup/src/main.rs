@@ -6,6 +6,9 @@
 //! age, then stops once the target is met — never touching worktrees with a
 //! running `lune` flow, an open editor/shell, or an active Cargo build lock.
 //!
+//! On Linux, every run first removes the test databases that finished worktrees left in
+//! `/dev/shm`, however much disk space is free.
+//!
 //! When invoked as root (via systemd or launchd), all operations inside the
 //! target user's home directory and desktop notifications run dropped to that
 //! user's UID/GID.
@@ -19,6 +22,7 @@ mod lune;
 mod process;
 mod scan;
 mod sys;
+mod testdb;
 mod types;
 
 use std::env;
@@ -30,10 +34,12 @@ use std::time::{Duration, Instant};
 use crate::cleanup::{
     NixGcOutcome, TmpCleanupStats, TriggerDecision, UserPhaseConfig, build_notification,
     build_summary_parts, clean_nix_tmp_dirs, decide_run_exit_code, decide_trigger,
-    effective_target_age, format_bytes, log, remaining_budget, run_nix_gc, run_user_phase,
-    run_user_phase_in_process, send_notification,
+    effective_target_age, format_bytes, log, log_errors, remaining_budget, run_nix_gc,
+    run_test_databases_phase, run_user_phase, run_user_phase_in_process, send_notification,
 };
-use crate::cli::{CliCommand, OrchestratorArgs, ParseOutcome, UserPhaseWorkerArgs};
+use crate::cli::{
+    CliCommand, OrchestratorArgs, ParseOutcome, TestDatabasesWorkerArgs, UserPhaseWorkerArgs,
+};
 use crate::constants::{
     HIGH_USAGE_THRESHOLD_PERCENT, NIX_GC_TIMEOUT_SECONDS, TOTAL_RUN_TIMEOUT_SECONDS,
 };
@@ -66,6 +72,7 @@ fn run(args_os: &[OsString]) -> i32 {
     let target_user = match &command {
         CliCommand::Orchestrator(args) => &args.user,
         CliCommand::UserPhaseWorker(args) => &args.user,
+        CliCommand::TestDatabasesWorker(args) => &args.user,
     };
 
     let passwd = match sys::passwd_by_name(target_user) {
@@ -96,6 +103,9 @@ fn run(args_os: &[OsString]) -> i32 {
     match command {
         CliCommand::UserPhaseWorker(worker_args) => {
             run_user_phase_entrypoint(&privilege, &worker_args, deadline)
+        }
+        CliCommand::TestDatabasesWorker(worker_args) => {
+            run_test_databases_entrypoint(&privilege, &worker_args, deadline)
         }
         CliCommand::Orchestrator(orch_args) => {
             let projects_dir = match &orch_args.projects_dir {
@@ -144,6 +154,17 @@ fn run(args_os: &[OsString]) -> i32 {
                 }
             };
 
+            // Before the disk cleanup, which can take most of an hour or have nothing to do.
+            if cfg!(target_os = "linux") {
+                run_test_databases_phase(
+                    &privilege,
+                    &projects_dir,
+                    &orch_args.shm_dir,
+                    orch_args.mode,
+                    deadline,
+                );
+            }
+
             let now_ns = TimestampNs::now();
             run_cleanup_orchestrator(
                 &orch_args,
@@ -184,6 +205,28 @@ fn run_user_phase_entrypoint(
         run_user_phase_in_process(privilege.target_name(), privilege.target_home(), &config);
     let encoded = ipc::encode_user_phase_stats_json(&stats);
     println!("{encoded}");
+    0
+}
+
+fn run_test_databases_entrypoint(
+    privilege: &ExecutionPrivilege,
+    args: &TestDatabasesWorkerArgs,
+    deadline: Instant,
+) -> i32 {
+    if privilege.drop_target().is_some() {
+        log(&format!(
+            "error: --_test-databases must not run as root targeting non-root user {:?}",
+            privilege.target_name().as_str()
+        ));
+        return 2;
+    }
+    run_test_databases_phase(
+        privilege,
+        &args.projects_dir,
+        &args.shm_dir,
+        args.mode,
+        deadline,
+    );
     0
 }
 
@@ -425,15 +468,7 @@ fn run_cleanup_orchestrator(
     all_errors.extend_from(&tmp_stats.errors);
     all_errors.extend_from(nix_outcome.errors());
 
-    for error_text in all_errors.iter() {
-        log(&format!("error: {error_text}"));
-    }
-    if all_errors.dropped_count() > 0 {
-        log(&format!(
-            "warning: {} additional error(s) omitted after reaching cap",
-            all_errors.dropped_count()
-        ));
-    }
+    log_errors(&all_errors);
 
     let tracked_freed_bytes = user_freed_bytes
         .saturating_add(tmp_stats.dirs_removed.freed_bytes())
