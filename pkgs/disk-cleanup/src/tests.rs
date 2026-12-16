@@ -40,6 +40,7 @@ use crate::sys::{
     self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
     OpenedRmtreeDir, RmtreeError, UnsafeReason, safe_rmtree, safe_rmtree_with_batch_max,
 };
+use crate::testdb::{parse_test_database_name, posix_cksum};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, DiskPercent,
     EmergencyFloor, EntryName, MtimeCutoff, NixGcAgeDays, NonRootAbsPath, RemovedBatch,
@@ -3716,4 +3717,57 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
         "below the emergency floor an active build must not protect its target/"
     );
     assert_eq!(armed_stats.targets_removed.count(), 1);
+}
+
+#[test]
+fn test_database_names_match_the_folder_by_posix_cksum() {
+    // From coreutils' `cksum`.
+    assert_eq!(posix_cksum(b""), 4_294_967_295);
+    assert_eq!(posix_cksum(b"123456789"), 930_766_865);
+    assert_eq!(posix_cksum(&[b'a'; 300]), 1_664_553_091);
+
+    let parse = |name: &str| {
+        let name = EntryName::try_from_bytes(name.as_bytes()).expect("valid entry name");
+        parse_test_database_name(&name, 1000)
+    };
+    assert_eq!(parse("garimpo-test-1000-930766865"), Some(930_766_865));
+    assert_eq!(parse("a-test-b-test-1000-7"), Some(7));
+    for other in [
+        "garimpo-test-1001-930766865",
+        "garimpo-test-1000-4294967296",
+        "garimpo-test-1000-+7",
+        "garimpo-test-1000-",
+        "garimpo-1000-7",
+        "-test-1000-7",
+        "lttng-ust-wait-11-1000",
+    ] {
+        assert_eq!(parse(other), None, "{other}");
+    }
+}
+
+#[test]
+fn test_databases_worker_flags_are_validated() {
+    let parse = |args: &[&str]| {
+        parse_args_with_user_resolver(&os_args(args), || Err("no default user".to_string()))
+    };
+    let worker = [
+        "--_test-databases",
+        "--user",
+        "tester",
+        "--projects-dir",
+        "/home/tester/Projects",
+        "--shm-dir",
+        "/dev/shm",
+    ];
+    assert!(matches!(
+        parse(&worker),
+        ParseOutcome::Parsed(CliCommand::TestDatabasesWorker(args)) if args.mode == CleanupMode::Apply
+    ));
+    for extra in ["--force", "--_user-phase"] {
+        assert!(matches!(
+            parse(&[&worker[..], &[extra]].concat()),
+            ParseOutcome::Error(message) if message.contains(extra)
+        ));
+    }
+    assert!(matches!(parse(&worker[..5]), ParseOutcome::Error(_)));
 }

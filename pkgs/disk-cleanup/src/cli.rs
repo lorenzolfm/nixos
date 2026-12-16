@@ -1,7 +1,7 @@
 //! Zero-dependency CLI argument parser and boundary validator.
 //!
-//! Parses raw `OsString` flags once into either `OrchestratorArgs` or
-//! `UserPhaseWorkerArgs` with validated Layer 3 types, rejecting cross-role
+//! Parses raw `OsString` flags once into `OrchestratorArgs`, `UserPhaseWorkerArgs` or
+//! `TestDatabasesWorkerArgs` with validated Layer 3 types, rejecting cross-role
 //! flag combinations at the edge.
 
 use std::ffi::OsString;
@@ -20,6 +20,7 @@ pub const USAGE: &str = "\
 usage: disk-cleanup [OPTIONS]
 
 Clean safe Nix and Rust artifacts when free space falls below the target.
+On Linux, every run also removes the test databases in /dev/shm that finished worktrees left.
 
 options:
   -h, --help                    Show this help message and exit
@@ -53,6 +54,7 @@ pub struct OrchestratorArgs {
     pub tmp_age: AgeDurationNs,
     pub mutants_tmp_age: AgeDurationNs,
     pub tmp_dir: NonRootAbsPath,
+    pub shm_dir: NonRootAbsPath,
     pub lock_file: Option<NonRootAbsPath>,
     pub mode: CleanupMode,
     pub force: bool,
@@ -73,11 +75,22 @@ pub struct UserPhaseWorkerArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestDatabasesWorkerArgs {
+    pub user: UserName,
+    pub projects_dir: SafeProjectsDir,
+    pub shm_dir: NonRootAbsPath,
+    pub mode: CleanupMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Orchestrator(OrchestratorArgs),
     UserPhaseWorker(UserPhaseWorkerArgs),
+    TestDatabasesWorker(TestDatabasesWorkerArgs),
 }
 
+// Built once per run, so the size of its largest variant doesn't matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseOutcome {
     Parsed(CliCommand),
@@ -124,12 +137,14 @@ where
     let mut tmp_age: Option<AgeDurationNs> = None;
     let mut mutants_tmp_age: Option<AgeDurationNs> = None;
     let mut tmp_dir: Option<NonRootAbsPath> = None;
+    let mut shm_dir: Option<NonRootAbsPath> = None;
     let mut lock_file: Option<NonRootAbsPath> = None;
     let mut mode = CleanupMode::Apply;
     let mut force = false;
     let mut no_notify = false;
     let mut verbose = false;
     let mut user_phase = false;
+    let mut test_databases = false;
     let mut now_ns: Option<TimestampNs> = None;
 
     let mut orchestrator_only_flag: Option<&'static str> = None;
@@ -182,6 +197,14 @@ where
                     return ParseOutcome::Error("--_user-phase does not take a value".to_string());
                 }
                 user_phase = true;
+            }
+            "--_test-databases" => {
+                if inline_value.is_some() {
+                    return ParseOutcome::Error(
+                        "--_test-databases does not take a value".to_string(),
+                    );
+                }
+                test_databases = true;
             }
             "--threshold" => {
                 orchestrator_only_flag.get_or_insert("--threshold");
@@ -436,6 +459,20 @@ where
                 };
                 tmp_dir = Some(parsed);
             }
+            "--shm-dir" => {
+                let raw = match take_value("--shm-dir", inline_value, args, &mut index) {
+                    Ok(val) => val,
+                    Err(msg) => return ParseOutcome::Error(msg),
+                };
+                if raw.is_empty() {
+                    return ParseOutcome::Error("--shm-dir must be non-empty".to_string());
+                }
+                let parsed = match NonRootAbsPath::normalize(&PathBuf::from(raw)) {
+                    Ok(path) => path,
+                    Err(err) => return ParseOutcome::Error(format!("invalid --shm-dir: {err}")),
+                };
+                shm_dir = Some(parsed);
+            }
             "--lock-file" => {
                 orchestrator_only_flag.get_or_insert("--lock-file");
                 let raw = match take_value("--lock-file", inline_value, args, &mut index) {
@@ -476,7 +513,30 @@ where
         }
     }
 
+    if test_databases {
+        if let Some(flag) = orchestrator_only_flag
+            .or(worker_only_flag)
+            .or(user_phase.then_some("--_user-phase"))
+        {
+            return ParseOutcome::Error(format!("{flag} is not valid with --_test-databases"));
+        }
+        let (Some(user), Some(projects_dir), Some(shm_dir)) = (user, projects_dir, shm_dir) else {
+            return ParseOutcome::Error(
+                "--_test-databases requires --user, --projects-dir and --shm-dir".to_string(),
+            );
+        };
+        return ParseOutcome::Parsed(CliCommand::TestDatabasesWorker(TestDatabasesWorkerArgs {
+            user,
+            projects_dir,
+            shm_dir,
+            mode,
+        }));
+    }
+
     if user_phase {
+        if shm_dir.is_some() {
+            orchestrator_only_flag.get_or_insert("--shm-dir");
+        }
         if let Some(flag) = orchestrator_only_flag {
             return ParseOutcome::Error(format!("{flag} is not valid with --_user-phase"));
         }
@@ -568,6 +628,11 @@ where
         None => NonRootAbsPath::from_absolute(std::path::Path::new("/tmp"))
             .expect("/tmp is a valid non-root absolute path"),
     };
+    let resolved_shm_dir = match shm_dir {
+        Some(path) => path,
+        None => NonRootAbsPath::from_absolute(std::path::Path::new("/dev/shm"))
+            .expect("/dev/shm is a valid non-root absolute path"),
+    };
 
     ParseOutcome::Parsed(CliCommand::Orchestrator(OrchestratorArgs {
         threshold: threshold.unwrap_or(ThresholdPercent::DEFAULT),
@@ -582,6 +647,7 @@ where
         tmp_age: tmp_age.unwrap_or(AgeDurationNs::DEFAULT_TMP),
         mutants_tmp_age: mutants_tmp_age.unwrap_or(AgeDurationNs::DEFAULT_MUTANTS_TMP),
         tmp_dir: resolved_tmp_dir,
+        shm_dir: resolved_shm_dir,
         lock_file,
         mode,
         force,

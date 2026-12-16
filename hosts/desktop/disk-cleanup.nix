@@ -9,6 +9,9 @@
 # Below the 60 GiB emergency floor, Rust target/ dirs of running lune flows,
 # open shells and active Cargo builds are deleted too (largest first, until
 # free space is back at 60 GiB): a failed build that reruns beats a full disk.
+#
+# Every run, whatever the free space, first removes the test databases that `dev
+# test` left in /dev/shm for worktrees that are merged or gone.
 {
   config,
   lib,
@@ -33,7 +36,7 @@ in {
     ];
 
     services.disk-cleanup = {
-      description = "Clean safe Nix and Rust artifacts when free space falls below target";
+      description = "Clean finished worktrees' test databases, and safe Nix and Rust artifacts when free space falls below target";
 
       # The timer owns when this runs. Without this, a rebuild that changes the
       # unit would block `nixos-rebuild` on a full GC/cleanup pass.
@@ -68,7 +71,7 @@ in {
     };
 
     timers.disk-cleanup = {
-      description = "Check free disk space every 5 minutes and clean safe Nix and Rust artifacts";
+      description = "Every 5 minutes, clean finished worktrees' test databases and check free disk space";
       wantedBy = ["timers.target"];
       timerConfig = {
         # Every 5 minutes, off :00/:05/... with tight accuracy so free space never

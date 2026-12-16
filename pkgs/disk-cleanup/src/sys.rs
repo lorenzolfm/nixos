@@ -306,31 +306,35 @@ impl AdvisoryLock {
     /// lockfiles without granting write access) and falls back to creating the lockfile
     /// only on `ENOENT`.
     pub fn try_acquire(lock_path: &NonRootAbsPath) -> io::Result<Option<Self>> {
-        let c_path = lock_path.as_abs().to_cstring();
-        let existing_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-        // SAFETY: `c_path` is a valid NUL-terminated path and `O_CREAT` is not set.
-        let mut raw_fd = unsafe { libc::open(c_path.as_ptr(), existing_flags) };
-
-        if raw_fd < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::NotFound {
-                return Err(err);
-            }
-            let parent = lock_path.parent();
-            fs::create_dir_all(parent.as_path())?;
-            let create_flags = libc::O_CREAT
-                | libc::O_RDWR
-                | libc::O_NOFOLLOW
-                | libc::O_CLOEXEC
-                | libc::O_NONBLOCK;
-            let mode: libc::c_uint = 0o600;
-            // SAFETY: `c_path` is NUL-terminated; `mode` is promoted `c_uint` for varargs.
-            raw_fd = unsafe { libc::open(c_path.as_ptr(), create_flags, mode) };
-            if raw_fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
+        match Self::try_acquire_existing(lock_path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            outcome => return outcome,
         }
-        assert!(raw_fd >= 0, "open returned negative fd");
+        fs::create_dir_all(lock_path.parent().as_path())?;
+        Self::try_lock(
+            lock_path,
+            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    }
+
+    /// Same as `try_acquire` for a lockfile another program owns: `ENOENT` is an error, and
+    /// neither the file nor its directory is created.
+    pub fn try_acquire_existing(lock_path: &NonRootAbsPath) -> io::Result<Option<Self>> {
+        Self::try_lock(
+            lock_path,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    }
+
+    fn try_lock(lock_path: &NonRootAbsPath, open_flags: libc::c_int) -> io::Result<Option<Self>> {
+        let c_path = lock_path.as_abs().to_cstring();
+        let mode: libc::c_uint = 0o600;
+        // SAFETY: `c_path` is NUL-terminated; `mode`, which `open` reads only with `O_CREAT`,
+        // is promoted `c_uint` for varargs.
+        let raw_fd = unsafe { libc::open(c_path.as_ptr(), open_flags, mode) };
+        if raw_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
 
         // SAFETY: `raw_fd` is a freshly opened owned file descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
