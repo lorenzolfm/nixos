@@ -41,6 +41,8 @@ in
         isNormalUser = true;
         uid = 1000;
         linger = true;
+        # Exercise extraSetup on a per-user profile without the wrapped tools.
+        packages = [pkgs.hello];
       };
       environment.systemPackages = [probes];
       systemd.packages = map (

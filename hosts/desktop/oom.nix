@@ -57,6 +57,8 @@ in {
       shift
       for name in "$@"; do
         path="$out/bin/$name"
+        # NixOS reuses this hook for each user's smaller package set.
+        [[ -L "$path" ]] || continue
         target=$(readlink "$path")
         rm "$path"
         makeWrapper "$target" "$path" --run "$adjust || true"
