@@ -14,8 +14,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::num::{NonZeroI32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::Duration;
 
+use crate::cleanup::log;
 use crate::constants::{LUNE_COMMAND_TIMEOUT_SECONDS, LUNE_FLOWS_MAX, SUBPROCESS_OUTPUT_BYTES_MAX};
 use crate::process::{
     self, CommandOptions, CommandOutcome, ProcessExit, StderrConfig, StdoutCapture, StdoutConfig,
@@ -63,6 +65,9 @@ const INACTIVE_FLOW_BADGES: &[&str] = &[
     "CI fix limit reached",
     "push failed",
     "merge failed",
+    "GitHub rate limit",
+    "trust prompt",
+    "network failed",
 ];
 
 /// Protection verdict for a candidate path against `ActiveLuneFlows`.
@@ -159,6 +164,15 @@ pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
     );
 
     match outcome {
+        // Lune can exit successfully but substitute IDs for every path when
+        // it cannot load the worktree map. No worktree can be cleared then.
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            stderr_tail,
+            ..
+        } if stderr_tail.contains("lune: worktrees are named by their ids") => {
+            ActiveLuneFlows::ProbeFailed(stderr_tail.trim().to_string())
+        }
         CommandOutcome::Completed {
             exit: ProcessExit::Success,
             stdout: StdoutCapture::Complete { text, .. },
@@ -194,10 +208,8 @@ pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
 
 /// Parse stdout of `lune flow list` into the set of worktrees with running flows.
 ///
-/// Expected summary line format from `lune`:
-///   `<worktree_path>  <flow_name> (<mode>)  <badge>`
-/// Indented detail lines begin with ASCII whitespace; header lines begin with
-/// `"flows:"` or equal `"no active flows"`.
+/// A summary needs an absolute path, a flow and mode, an optional agent,
+/// and a badge. An unresolved worktree ID makes the snapshot unsafe to use.
 pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, String> {
     if raw.len() > SUBPROCESS_OUTPUT_BYTES_MAX {
         return Err("lune flow list output exceeded SUBPROCESS_OUTPUT_BYTES_MAX".to_string());
@@ -218,38 +230,36 @@ pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, Strin
             || trimmed_end.starts_with(' ')
             || trimmed_end.starts_with('\t')
             || trimmed_end.starts_with("flows:")
+            || trimmed_end.starts_with("github:")
             || trimmed_end == "no active flows"
         {
             continue;
         }
 
-        // Flow summary lines use double-space delimiters:
-        // `<path>  <flow_name> (<mode>)  <badge>`
-        let mut columns = trimmed_end.split("  ").filter(|part| !part.is_empty());
-        let Some(raw_path) = columns.next() else {
+        if !trimmed_end.starts_with('/') {
+            // Folders::named also falls back to an ID for a single missing
+            // worktree. Only a failure to load the entire map warns on stderr.
+            if let Some((id, _)) = trimmed_end
+                .strip_prefix("worktree ")
+                .and_then(|row| row.split_once("  "))
+                && id.len() == 16
+                && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(format!("lune flow list has no path for worktree {id}"));
+            }
+
+            // The scan and every pre-deletion recheck run in the same user process.
+            static WARN_UNKNOWN_HEADER: Once = Once::new();
+            WARN_UNKNOWN_HEADER.call_once(|| {
+                let header: String = trimmed_end.chars().take(200).collect();
+                log(&format!(
+                    "warning: ignoring unknown lune flow list header: {header:?}"
+                ));
+            });
             continue;
-        };
-        let Some(_flow_and_mode) = columns.next() else {
-            return Err(format!(
-                "malformed lune flow list line (missing columns): {trimmed_end:?}"
-            ));
-        };
-        let Some(badge_raw) = columns.next() else {
-            return Err(format!(
-                "malformed lune flow list line (missing status badge): {trimmed_end:?}"
-            ));
-        };
-        let badge = badge_raw.trim();
-        if badge.is_empty() {
-            return Err(format!(
-                "malformed lune flow list line (empty status badge): {trimmed_end:?}"
-            ));
         }
 
-        let worktree = NonRootAbsPath::from_absolute(Path::new(raw_path)).map_err(|err| {
-            format!("invalid worktree path in lune flow list ({raw_path:?}): {err}")
-        })?;
-
+        let (worktree, badge) = parse_lune_flow_summary(trimmed_end)?;
         if !is_flow_badge_running(badge) {
             continue;
         }
@@ -283,6 +293,50 @@ pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, Strin
 
     assert!(active.len() <= LUNE_FLOWS_MAX);
     Ok(active)
+}
+
+/// Parse one absolute-path summary before deciding whether it protects a worktree.
+fn parse_lune_flow_summary(line: &str) -> Result<(NonRootAbsPath, &str), String> {
+    assert!(line.starts_with('/'));
+    let mut columns = line.splitn(3, "  ");
+    let raw_path = columns.next().expect("splitn yields the path first");
+    let (Some(flow_and_mode), Some(status)) = (columns.next(), columns.next()) else {
+        return Err(format!(
+            "malformed lune flow list line (missing columns): {line:?}"
+        ));
+    };
+
+    // Lune does not escape separators in paths or names. A missing or
+    // second mode delimiter can mean the path was cut short.
+    let valid_flow = flow_and_mode
+        .strip_suffix(')')
+        .and_then(|flow| flow.rsplit_once(" ("))
+        .is_some_and(|(name, mode)| !name.is_empty() && !name.starts_with(' ') && !mode.is_empty());
+    let another_mode = status.contains(" (interactive)  ") || status.contains(" (unattended)  ");
+    if !valid_flow || another_mode {
+        return Err(format!(
+            "malformed lune flow list line (invalid or ambiguous flow and mode): {line:?}"
+        ));
+    }
+
+    // Stage labels can contain double spaces, even before a word like
+    // "paused". Strip only Lune's known agent column and keep the entire
+    // remaining badge. A new agent will conservatively count as active.
+    let badge = match status.split_once("  ") {
+        Some((agent, badge)) if agent.trim().is_empty() || badge.trim().is_empty() => None,
+        Some(("agy" | "claude" | "codex" | "pi" | "unknown", badge)) => Some(badge),
+        None if status.trim().is_empty() => None,
+        _ => Some(status),
+    };
+    let Some(badge) = badge else {
+        return Err(format!(
+            "malformed lune flow list line (empty agent or badge): {line:?}"
+        ));
+    };
+
+    let worktree = NonRootAbsPath::from_absolute(Path::new(raw_path))
+        .map_err(|err| format!("invalid worktree path in lune flow list ({raw_path:?}): {err}"))?;
+    Ok((worktree, badge.trim()))
 }
 
 /// Return whether a `lune flow list` status badge represents a running/active flow.
