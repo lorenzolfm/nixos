@@ -119,7 +119,13 @@
       };
       videoDrivers = ["nvidia"];
     };
-    displayManager.gdm.enable = true;
+    displayManager.gdm = {
+      enable = true;
+      # Background jobs run here with nobody logged in at the screen, so the
+      # login screen must not suspend the machine on idle; manual suspend
+      # stays enabled.
+      autoSuspend = false;
+    };
     displayManager.defaultSession = "hyprland-uwsm";
     desktopManager.gnome.enable = true;
     # GNOME turns on the Orca screen reader by default; it isn't used here.
