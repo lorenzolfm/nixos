@@ -19,11 +19,12 @@
   nested = lib.filter (path: lib.any (other: lib.hasPrefix "${other}/" path) linked) linked;
   # Nix normalises a path before pathExists sees it, so ".", "..", "../hosts",
   # "a/./b", "a//b" and "a/" would all pass as entries in home/.
-  malformed = lib.filter (path:
-    builtins.match "[^/]+(/[^/]+)*" path
-    == null
-    || lib.any (part: part == "." || part == "..") (lib.splitString "/" path))
-  linked;
+  malformed =
+    lib.filter (path:
+      builtins.match "[^/]+(/[^/]+)*" path
+      == null
+      || lib.any (part: part == "." || part == "..") (lib.splitString "/" path))
+    linked;
 
   # Every JSON file Home Manager links. The installed skills are upstream's.
   jsonFiles = lib.filter (file: lib.hasSuffix ".json" file && !lib.hasPrefix ".agents/skills/" file) homeFiles;
