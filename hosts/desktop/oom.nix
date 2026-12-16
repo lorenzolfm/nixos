@@ -12,9 +12,9 @@ in {
   systemd = {
     services.nix-daemon.serviceConfig.OOMPolicy = "continue";
 
-    # Keep the floor set by PID 1 above zero. Chrome tries to reset its
-    # own score to 0. Below this floor that write fails, so the browser
-    # keeps the 200 it inherits from the launcher.
+    # Chrome tries to reset its score to 0. The floor set by PID 1 makes
+    # that fail under the user manager, preserving the launcher's 200.
+    # A separate login scope has no such floor.
     services."user@".serviceConfig.OOMScoreAdjust = session;
     user = {
       settings.Manager.DefaultOOMScoreAdjust = app;
@@ -65,9 +65,11 @@ in {
       done
     }
 
-    # Hyprland starts the launchers directly, outside systemd's app units.
+    # Apps started directly by Hyprland or Waybar inherit the session
+    # score. Swappy and pavucontrol live in the per-user profile.
     wrap_commands 'echo ${toString app} > /proc/self/oom_score_adj' \
-      rofi vicinae ghostty nautilus google-chrome google-chrome-stable
+      rofi vicinae ghostty nautilus google-chrome google-chrome-stable \
+      librepods swappy pavucontrol
 
     # A login scope already gives lune 0. Only lower the score when
     # starting it from an app such as a graphical terminal.

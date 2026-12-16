@@ -19,13 +19,18 @@
     cat /proc/self/oom_score_adj
     "$@"
   '';
-  probes = pkgs.runCommand "score-probes" {} ''
-    mkdir -p "$out/bin"
-    for name in cargo cargo-nextest rustc cc c++ gcc g++ ld ld.bfd ld.gold lune luned lune-mux \
-      rofi vicinae ghostty nautilus google-chrome google-chrome-stable; do
-      ln -s ${report} "$out/bin/$name"
-    done
-  '';
+  buildTools = ["cargo" "cargo-nextest" "rustc" "cc" "c++" "gcc" "g++" "ld" "ld.bfd" "ld.gold"];
+  launchers = ["rofi" "vicinae"];
+  apps = ["ghostty" "nautilus" "librepods" "google-chrome" "google-chrome-stable"];
+  userApps = ["swappy" "pavucontrol"];
+  lune = ["lune" "luned" "lune-mux"];
+  probesFor = names:
+    pkgs.linkFarm "score-probes" (map (name: {
+        name = "bin/${name}";
+        path = report;
+      })
+      names);
+  probes = probesFor (buildTools ++ launchers ++ apps ++ lune);
 in
   pkgs.testers.runNixOSTest {
     name = "desktop-oom";
@@ -41,8 +46,8 @@ in
         isNormalUser = true;
         uid = 1000;
         linger = true;
-        # Exercise extraSetup on a per-user profile without the wrapped tools.
-        packages = [pkgs.hello];
+        # Match the desktop's smaller per-user profile, without the build tools.
+        packages = [(probesFor userApps)];
       };
       environment.systemPackages = [probes];
       systemd.packages = map (
@@ -56,6 +61,8 @@ in
 
     testScript = ''
       machine.wait_for_unit("user@1000.service")
+      manager = machine.succeed("systemctl show user@1000.service -p MainPID --value").strip()
+      assert machine.succeed(f"cat /proc/{manager}/oom_score_adj").strip() == "100"
 
       def agent(command: str) -> str:
           return machine.succeed(f"su - agent -c 'XDG_RUNTIME_DIR=/run/user/1000 {command}'").strip()
@@ -69,15 +76,29 @@ in
 
       run = "systemd-run --user --wait --pipe --quiet"
       assert agent(f"{run} cat /proc/self/oom_score_adj") == "200"
-      assert agent(f"{run} lune luned lune-mux").split() == ["100", "100", "100"]
-      # The .desktop file uses an absolute store path, bypassing the browser wrapper.
-      launcher = f"{run} -p OOMScoreAdjust=100"
-      assert agent(f"{launcher} rofi ${probes}/bin/google-chrome-stable").split() == ["200", "200"]
-      assert agent(f"{launcher} google-chrome") == "200"
-      assert agent("lune-mux cargo ${report}").split() == ["0", "800", "800"]
-      assert agent("cargo-nextest ${report}").split() == ["800", "800"]
-      assert agent("rustc ${report}").split() == ["800", "800"]
-      assert agent("ld") == "800"
+      for command in ${builtins.toJSON lune}:
+          assert agent(f"{run} {command}") == "100", command
+          assert agent(command) == "0", command
+
+      # Hyprland and Waybar launch these directly from the session.
+      session = f"{run} -p OOMScoreAdjust=100"
+      for command in ${builtins.toJSON (apps ++ userApps)}:
+          assert agent(f"{session} {command}") == "200", command
+
+      # The .desktop file bypasses the wrapper. Verify that the browser
+      # probe really can reset 200 to 0 without the user manager's floor.
+      browser = "${probes}/bin/google-chrome-stable"
+      assert agent(f"choom --adjust 200 -- {browser}") == "0"
+      for launcher in ${builtins.toJSON launchers}:
+          launcher_score, browser_score = agent(f"{session} {launcher} {browser}").split()
+          assert launcher_score == "200", launcher
+          assert browser_score == "200", launcher
+
+      for tool in ${builtins.toJSON buildTools}:
+          mux_score, tool_score, child_score = agent(f"lune-mux {tool} ${report}").split()
+          assert mux_score == "0", tool
+          assert tool_score == "800", tool
+          assert child_score == "800", tool
 
       machine.wait_for_unit("nix-daemon.socket")
       out = agent("nix-build --no-out-link ${probe}")
