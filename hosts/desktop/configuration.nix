@@ -6,6 +6,7 @@
     ./hardware-configuration.nix
     ./backup.nix
     ./disk-cleanup.nix
+    ./oom.nix
     ./rebuild-drift.nix
     ./scb-repo.nix
     ./numes.nix
@@ -105,9 +106,9 @@
       freeSwapThreshold = 10;
       extraArgs = [
         "--avoid"
-        "(^systemd|Hyprland|gnome-shell|gnome-keyring|^gdm|pipewire|wireplumber|dbus-broker|dconf|xdg-|at-spi|gvfsd|swaync|waybar|portal|sshd|tailscaled|NetworkManager)"
+        "(^systemd|Hyprland|gnome-shell|gnome-keyring|^gdm|pipewire|wireplumber|dbus-broker|dconf|xdg-|at-spi|gvfsd|swaync|waybar|^luned$|^lune-mux$|portal|sshd|tailscaled|NetworkManager)"
         "--prefer"
-        "(chrome|rust-analyzer)"
+        "rust-analyzer"
       ];
     };
 
