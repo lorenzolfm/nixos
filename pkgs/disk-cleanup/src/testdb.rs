@@ -57,7 +57,7 @@ struct Server {
     pid: NonZeroU32,
     executable: PathBuf,
     /// The folder `dev` ran in, from the environment the server was started with.
-    started_in: Option<NonRootAbsPath>,
+    started_in: NonRootAbsPath,
 }
 
 enum Verdict {
@@ -83,6 +83,15 @@ pub fn clean_test_databases(
         }
     };
     if databases.is_empty() {
+        return stats;
+    }
+
+    // Each database asks again for itself. Asking once first keeps a luned that hangs from
+    // costing a timeout for every one of them.
+    if let ActiveLuneFlows::ProbeFailed(err) = lune::query_active_flows() {
+        stats.errors.push_truncated(format!(
+            "kept every test database: lune flow list failed: {err}"
+        ));
         return stats;
     }
 
@@ -150,15 +159,16 @@ fn clean_test_database(
     let lock_path = EntryName::try_from_bytes(TEST_DATABASE_LOCK_NAME.as_bytes())
         .and_then(|name| database.dir.join_entry(&name))
         .map_err(|err| err.to_string())?;
+    // `dev test` refuses a directory made with another mode than its own, so never make one.
     let Some(_lock) =
-        AdvisoryLock::try_acquire(&lock_path).map_err(|err| format!("lock: {err}"))?
+        AdvisoryLock::try_acquire_existing(&lock_path).map_err(|err| format!("lock: {err}"))?
     else {
         return keep("its lock is held");
     };
 
     let data_dir = database.dir.as_path().join("data");
     let server = find_server(&data_dir).map_err(|err| format!("find its server: {err}"))?;
-    let started_in = server.as_ref().and_then(|found| found.started_in.as_ref());
+    let started_in = server.as_ref().map(|found| &found.started_in);
     let reason = match judge(database, started_in, folders, projects_dir)? {
         Verdict::Done(reason) => reason,
         Verdict::Keep(why) => return keep(&why),
@@ -202,6 +212,15 @@ fn judge(
     folders: &FoldersByCksum,
     projects_dir: &SafeProjectsDir,
 ) -> Result<Verdict, String> {
+    // No folder found has to mean the folder is gone, not that the name came from elsewhere.
+    if let Some(folder) = started_in
+        && posix_cksum(folder.as_os_str().as_bytes()) != database.folder_cksum
+    {
+        return Err(format!(
+            "its server started in {}, which isn't the folder in its name",
+            folder.display()
+        ));
+    }
     let flows = lune::query_active_flows();
     if let ActiveLuneFlows::ProbeFailed(err) = &flows {
         return Err(format!("lune flow list failed: {err}"));
@@ -235,8 +254,11 @@ fn judge(
         return Ok(Verdict::Done("its folder is gone"));
     }
     for folder in &candidates {
-        let Some(worktree) = merged_worktree_of(folder, projects_dir) else {
-            return Ok(Verdict::Keep(format!("{} isn't merged", folder.display())));
+        let Some(worktree) = finished_worktree_of(folder, projects_dir) else {
+            return Ok(Verdict::Keep(format!(
+                "{} isn't finished",
+                folder.display()
+            )));
         };
         // `dev test` compiles between making the database and connecting to it.
         match sys::is_dir_busy(&worktree) {
@@ -263,8 +285,9 @@ fn is_gone(folder: &NonRootAbsPath) -> bool {
     })
 }
 
-/// The worktree that holds `folder`, if its branch is merged or deleted upstream.
-fn merged_worktree_of(
+/// The worktree that holds `folder`, if its branch is merged or deleted upstream and nothing
+/// in it is uncommitted: a branch without commits of its own yet counts as merged too.
+fn finished_worktree_of(
     folder: &NonRootAbsPath,
     projects_dir: &SafeProjectsDir,
 ) -> Option<NonRootAbsPath> {
@@ -279,9 +302,10 @@ fn merged_worktree_of(
     .into_iter()
     .filter(|worktree| folder.as_path().starts_with(worktree.path.as_path()))
     .max_by_key(|worktree| worktree.path.as_path().components().count())?;
-    git::inspect_repo_branches(&git_bin, folder)
+    let is_finished = git::inspect_repo_branches(&git_bin, folder)
         .is_branch_merged_or_gone(worktree.branch.as_deref()?)
-        .then_some(worktree.path)
+        && git::is_worktree_clean(&git_bin, &worktree.path);
+    is_finished.then_some(worktree.path)
 }
 
 /// List this account's test databases that hold anything besides their lock.
@@ -303,10 +327,12 @@ fn find_test_databases(shm_dir: &NonRootAbsPath, uid: u32) -> io::Result<Vec<Tes
         // Another account can make a directory with this name in `/dev/shm`.
         let is_own_dir = fs::symlink_metadata(dir.as_path())
             .is_ok_and(|meta| meta.file_type().is_dir() && meta.uid() == uid);
-        if is_own_dir && list_all_but_lock(&dir).is_ok_and(|paths| !paths.is_empty()) {
+        // One that can't be listed stays in, so that cleaning it reports why.
+        if is_own_dir && !list_all_but_lock(&dir).is_ok_and(|paths| paths.is_empty()) {
             databases.push(TestDatabase { dir, folder_cksum });
         }
     }
+    assert!(databases.len() <= CANDIDATES_MAX);
     Ok(databases)
 }
 
@@ -432,7 +458,8 @@ fn find_server(data_dir: &Path) -> io::Result<Option<Server>> {
         .split(|&byte| byte == 0)
         .find_map(|variable| variable.strip_prefix(b"PWD="))
         .map(|value| PathBuf::from(OsString::from_vec(value.to_vec())))
-        .and_then(|path| NonRootAbsPath::from_absolute(&path).ok());
+        .ok_or_else(|| io::Error::other("its environment has no PWD"))
+        .and_then(|path| NonRootAbsPath::from_absolute(&path))?;
     Ok(Some(Server {
         pid,
         executable: fs::read_link(proc_dir.join("exe"))?,
@@ -444,6 +471,7 @@ fn find_server(data_dir: &Path) -> io::Result<Option<Server>> {
 ///
 /// The server's end of each connection carries the path of the socket it was accepted on.
 pub fn count_connections(proc_net_unix: &str, database_dir: &Path) -> usize {
+    assert!(database_dir.is_absolute(), "database_dir must be absolute");
     let socket = format!(" {}/.s.PGSQL.", database_dir.display());
     proc_net_unix
         .lines()
@@ -486,6 +514,11 @@ fn memory_bytes(server_pid: NonZeroU32) -> u64 {
 
 /// Stop Postgres as `dev test-stop` does, with the `pg_ctl` installed beside the server.
 fn stop_server(server: &Server, data_dir: &Path, deadline: Instant) -> Result<(), String> {
+    assert!(data_dir.is_absolute(), "data_dir must be absolute");
+    assert!(
+        server.executable.is_absolute(),
+        "server executable must be absolute"
+    );
     let cap = Duration::from_secs(TEST_DATABASE_STOP_TIMEOUT_SECONDS);
     let Some(timeout) = remaining_budget(deadline, cap) else {
         return Err("timeout budget exhausted".to_string());
@@ -524,6 +557,11 @@ fn stop_server(server: &Server, data_dir: &Path, deadline: Instant) -> Result<()
 fn list_all_but_lock(database_dir: &NonRootAbsPath) -> io::Result<Vec<NonRootAbsPath>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(database_dir.as_path())? {
+        if paths.len() >= TMP_DIR_ENTRIES_MAX {
+            return Err(io::Error::other(format!(
+                "more than {TMP_DIR_ENTRIES_MAX} entries"
+            )));
+        }
         let name = entry?.file_name();
         if name != TEST_DATABASE_LOCK_NAME {
             paths.push(database_dir.join_entry(&EntryName::try_from_os_str(&name)?)?);
@@ -535,6 +573,7 @@ fn list_all_but_lock(database_dir: &NonRootAbsPath) -> io::Result<Vec<NonRootAbs
 /// Delete everything in the database's directory but its lock, which a waiting `dev test`
 /// may already have open.
 fn remove_all_but_lock(shm_dir: &NonRootAbsPath, database: &TestDatabase) -> io::Result<()> {
+    assert_eq!(&database.dir.parent(), shm_dir.as_abs());
     // Under this name, a delete that stops partway can't pass for a whole cluster.
     let data_dir = database.dir.as_path().join("data");
     match fs::rename(&data_dir, data_dir.with_extension("removed")) {

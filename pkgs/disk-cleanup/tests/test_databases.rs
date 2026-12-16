@@ -15,6 +15,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 struct Fixture {
     root: PathBuf,
     active_flows: Vec<PathBuf>,
+    /// What the fake `lune flow list` exits with.
+    lune_exit_code: u8,
 }
 
 struct Database {
@@ -77,6 +79,7 @@ impl Fixture {
         let fixture = Self {
             root,
             active_flows: Vec::new(),
+            lune_exit_code: 0,
         };
         symlink(find_program("git"), fixture.root.join("bin/git")).expect("link git");
         for name in ["nix-env", "nix-store", "nix-collect-garbage"] {
@@ -137,6 +140,11 @@ impl Fixture {
 
     fn start_database(&self, folder: &Path) -> Database {
         let database = self.create_database(folder);
+        self.start_server(&database, folder);
+        database
+    }
+
+    fn start_server(&self, database: &Database, folder: &Path) {
         let options = format!(
             "-c listen_addresses='' -c unix_socket_directories={} -c fsync=off",
             database.dir.display()
@@ -149,7 +157,6 @@ impl Fixture {
             .arg(database.dir.join("data"))
             .current_dir(folder)
             .env("PWD", folder));
-        database
     }
 
     /// Run `disk-cleanup` with free space far above its target, and return its log.
@@ -161,6 +168,7 @@ impl Fixture {
                 folder.display()
             ));
         }
+        flows.push_str(&format!("exit {}", self.lune_exit_code));
         self.write_program("lune", &flows);
 
         let path_arg = |name: &str| self.root.join(name).into_os_string();
@@ -253,6 +261,16 @@ fn removes_only_the_databases_of_finished_worktrees() {
     // With no server to ask, only the number says whose this is.
     let stopped = fixture.create_database(&fixture.add_worktree("stopped", false));
 
+    // Nothing committed yet, which git calls merged as well.
+    let started_worktree = fixture.worktree("started");
+    let path_arg = started_worktree.to_str().expect("utf-8");
+    git(
+        &fixture.worktree("main"),
+        &["worktree", "add", "--quiet", "-b", "started", path_arg],
+    );
+    fs::write(started_worktree.join("work"), "").expect("write work");
+    let started = fixture.start_database(&started_worktree);
+
     let gone_worktree = fixture.add_worktree("gone", false);
     let gone = fixture.start_database(&gone_worktree);
     fs::remove_dir_all(&gone_worktree).expect("remove worktree");
@@ -271,6 +289,7 @@ fn removes_only_the_databases_of_finished_worktrees() {
     }
     assert!(running.is_serving(), "{stderr}");
     assert!(open.is_serving(), "{stderr}");
+    assert!(started.is_serving(), "{stderr}");
     assert!(stopped.dir.join("data/PG_VERSION").exists(), "{stderr}");
     assert!(
         stderr.contains("of memory by removing 2 test database(s)"),
@@ -339,10 +358,19 @@ fn keeps_a_database_in_use_until_it_is_free() {
 
 #[test]
 fn keeps_every_database_when_it_cannot_tell_whose_they_are() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let worktree = fixture.add_worktree("gone", false);
     let database = fixture.create_database(&worktree);
     fs::remove_dir_all(&worktree).expect("remove worktree");
+
+    fixture.lune_exit_code = 1;
+    let stderr = fixture.clean(&[]);
+    assert!(
+        stderr.contains("kept every test database: lune flow list failed"),
+        "{stderr}"
+    );
+    assert!(database.dir.join("data/PG_VERSION").exists(), "{stderr}");
+    fixture.lune_exit_code = 0;
 
     let projects = fixture.root.join("Projects");
     let unmounted = fixture.root.join("unmounted");
@@ -354,6 +382,19 @@ fn keeps_every_database_when_it_cannot_tell_whose_they_are() {
     fs::rename(&unmounted, &projects).expect("bring the projects back");
     let stderr = fixture.clean(&[]);
     database.assert_removed(&stderr);
+}
+
+#[test]
+fn keeps_a_database_whose_server_started_in_another_folder() {
+    let fixture = Fixture::new();
+    let worktree = fixture.add_worktree("gone", false);
+    let database = fixture.create_database(&worktree);
+    fs::remove_dir_all(&worktree).expect("remove worktree");
+    fixture.start_server(&database, &fixture.worktree("main"));
+
+    let stderr = fixture.clean(&[]);
+    assert!(stderr.contains("isn't the folder in its name"), "{stderr}");
+    assert!(database.is_serving(), "{stderr}");
 }
 
 #[track_caller]
