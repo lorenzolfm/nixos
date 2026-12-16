@@ -402,3 +402,6 @@ in
       Hyprland --verify-config --config ${./home/.config/hypr/hyprland.lua}
     '';
   }
+  // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+    desktop-oom = import ./hosts/desktop/oom-test.nix {inherit pkgs;};
+  }
