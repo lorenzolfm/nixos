@@ -2861,6 +2861,72 @@ fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
 }
 
 #[test]
+fn lune_flow_list_accepts_github_quota_with_and_without_reset_times() {
+    for quota in [
+        "github: GraphQL 4697/5000 · REST 4984/5000",
+        "github: GraphQL 4982/5000 (resets in 22m 5s) · REST 4934/5000 (resets in 41m 58s)",
+    ] {
+        let sample = format!(
+            "flows: default\n\
+             {quota}\n\
+             /home/lorenzo/Projects/misc/cdk/bls  review (unattended)  reviewed\n\
+             /projects/running  default (unattended)  3/3 CI\n\
+             /projects/queued  default (unattended)  codex  queued\n\
+             /projects/done  review (unattended)  claude  fixed\n"
+        );
+        let active = parse_lune_flow_list(&sample).expect("parse quota and flow rows");
+        assert_eq!(
+            active
+                .get(Path::new("/projects/running"))
+                .map(String::as_str),
+            Some("3/3 CI")
+        );
+        assert_eq!(
+            active
+                .get(Path::new("/projects/queued"))
+                .map(String::as_str),
+            Some("queued")
+        );
+        assert!(!active.contains_key(Path::new("/home/lorenzo/Projects/misc/cdk/bls")));
+        assert!(!active.contains_key(Path::new("/projects/done")));
+    }
+}
+
+#[test]
+fn lune_probe_fails_closed_when_lune_cannot_load_worktree_paths() {
+    let fixture = TestFixture::new("lune-no-paths");
+    let lune = fixture.root.as_path().join("lune");
+    fs::write(
+        &lune,
+        "#!/bin/sh\n\
+         echo 'lune: worktrees are named by their ids, as lookup failed' >&2\n\
+         echo 'worktree 0123456789abcdef  default (unattended)  codex  1/3 implement'\n",
+    )
+    .expect("write fake lune");
+    chmod(&lune, 0o755);
+    assert!(matches!(
+        crate::lune::query_active_flows_with_bin(&lune),
+        ActiveLuneFlows::ProbeFailed(reason) if reason.contains("lookup failed")
+    ));
+}
+
+#[test]
+fn lune_flow_list_rejects_broken_absolute_rows_even_after_unknown_headers() {
+    for row in [
+        "/projects/broken",
+        "/projects/broken  only-two-cols",
+        "/projects/broken    1/3 implement",
+        "/projects/broken  default (unattended)  ",
+        "/projects/broken  default (unattended)  \t",
+        "/projects/broken  default (unattended)  codex  ",
+    ] {
+        let sample = format!("future: new header\n{row}\n");
+        let error = parse_lune_flow_list(&sample).expect_err("a broken row must fail closed");
+        assert!(error.contains("/projects/broken"), "{error}");
+    }
+}
+
+#[test]
 fn lune_flow_list_parser_distinguishes_running_from_paused_and_done_and_fails_closed() {
     let sample = "\
 flows: default
@@ -2938,6 +3004,9 @@ flows: default
     assert!(!is_flow_badge_running("reviewed"));
     assert!(!is_flow_badge_running("merged"));
     assert!(!is_flow_badge_running("rebase failed"));
+    assert!(!is_flow_badge_running("GitHub rate limit"));
+    assert!(!is_flow_badge_running("trust prompt"));
+    assert!(!is_flow_badge_running("network failed"));
 
     // Empty and "no active flows" succeed with an empty map.
     assert!(
@@ -2946,9 +3015,12 @@ flows: default
             .is_empty()
     );
 
-    // Malformed lines fail closed with Err.
-    assert!(parse_lune_flow_list("/home/lorenzo/repo  only-two-cols\n").is_err());
-    assert!(parse_lune_flow_list("relative/path  default (unattended)  1/3 implement\n").is_err());
+    // Only absolute paths start flow summaries, even if a header has several columns.
+    assert!(
+        parse_lune_flow_list("relative/path  default (unattended)  1/3 implement\n")
+            .expect("ignore non-absolute line")
+            .is_empty()
+    );
 }
 
 #[test]

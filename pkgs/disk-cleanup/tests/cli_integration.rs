@@ -400,8 +400,10 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
         &format!(
             "#!/bin/sh\n\
              echo 'flows: default'\n\
-             echo '{}  default (unattended)  1/3 implement'\n\
-             echo '{}  default (unattended)  paused'\n\
+             echo 'github: GraphQL 4697/5000 · REST 4984/5000'\n\
+             echo 'future: new header'\n\
+             echo '{}  default (unattended)  codex  1/3 implement'\n\
+             echo '{}  default (unattended)  claude  paused'\n\
              echo '  you paused it at land; resume when ready'\n",
             running_dir.display(),
             paused_dir.display(),
@@ -443,6 +445,13 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
         !paused_target.exists(),
         "paused worktree fresh target/ should be deleted under pressure; stderr:\n{stderr}"
     );
+    // The scan and the pre-deletion recheck both see the same header.
+    assert_eq!(
+        stderr.matches("unknown lune flow list header").count(),
+        1,
+        "expected one warning per run:\n{stderr}"
+    );
+    assert!(stderr.contains("future: new header"), "{stderr}");
     assert!(
         stderr.contains("skipped Rust target/ (running lune flow: 1/3 implement)"),
         "stderr must explain why running flow was skipped:\n{stderr}"

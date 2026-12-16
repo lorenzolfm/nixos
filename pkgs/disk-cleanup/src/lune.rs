@@ -14,8 +14,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::num::{NonZeroI32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::Duration;
 
+use crate::cleanup::log;
 use crate::constants::{LUNE_COMMAND_TIMEOUT_SECONDS, LUNE_FLOWS_MAX, SUBPROCESS_OUTPUT_BYTES_MAX};
 use crate::process::{
     self, CommandOptions, CommandOutcome, ProcessExit, StderrConfig, StdoutCapture, StdoutConfig,
@@ -63,6 +65,9 @@ const INACTIVE_FLOW_BADGES: &[&str] = &[
     "CI fix limit reached",
     "push failed",
     "merge failed",
+    "GitHub rate limit",
+    "trust prompt",
+    "network failed",
 ];
 
 /// Protection verdict for a candidate path against `ActiveLuneFlows`.
@@ -159,6 +164,15 @@ pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
     );
 
     match outcome {
+        // Lune can exit successfully but substitute IDs for every path when
+        // it cannot load the worktree map. No worktree can be cleared then.
+        CommandOutcome::Completed {
+            exit: ProcessExit::Success,
+            stderr_tail,
+            ..
+        } if stderr_tail.contains("lune: worktrees are named by their ids") => {
+            ActiveLuneFlows::ProbeFailed(stderr_tail.trim().to_string())
+        }
         CommandOutcome::Completed {
             exit: ProcessExit::Success,
             stdout: StdoutCapture::Complete { text, .. },
@@ -194,10 +208,8 @@ pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
 
 /// Parse stdout of `lune flow list` into the set of worktrees with running flows.
 ///
-/// Expected summary line format from `lune`:
-///   `<worktree_path>  <flow_name> (<mode>)  <badge>`
-/// Indented detail lines begin with ASCII whitespace; header lines begin with
-/// `"flows:"` or equal `"no active flows"`.
+/// Only absolute paths start summaries. Lune prints the badge last, after
+/// the flow and mode, with an optional agent column in newer versions.
 pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, String> {
     if raw.len() > SUBPROCESS_OUTPUT_BYTES_MAX {
         return Err("lune flow list output exceeded SUBPROCESS_OUTPUT_BYTES_MAX".to_string());
@@ -218,27 +230,39 @@ pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, Strin
             || trimmed_end.starts_with(' ')
             || trimmed_end.starts_with('\t')
             || trimmed_end.starts_with("flows:")
+            || trimmed_end.starts_with("github:")
             || trimmed_end == "no active flows"
         {
             continue;
         }
 
-        // Flow summary lines use double-space delimiters:
-        // `<path>  <flow_name> (<mode>)  <badge>`
-        let mut columns = trimmed_end.split("  ").filter(|part| !part.is_empty());
-        let Some(raw_path) = columns.next() else {
+        if !trimmed_end.starts_with('/') {
+            // The scan and every pre-deletion recheck run in the same user process.
+            static WARN_UNKNOWN_HEADER: Once = Once::new();
+            WARN_UNKNOWN_HEADER.call_once(|| {
+                let header: String = trimmed_end.chars().take(200).collect();
+                log(&format!(
+                    "warning: ignoring unknown lune flow list header: {header:?}"
+                ));
+            });
             continue;
-        };
-        let Some(_flow_and_mode) = columns.next() else {
+        }
+
+        let Some((raw_path, rest)) = trimmed_end.split_once("  ") else {
             return Err(format!(
                 "malformed lune flow list line (missing columns): {trimmed_end:?}"
             ));
         };
-        let Some(badge_raw) = columns.next() else {
+        let Some((flow, badge_raw)) = rest.rsplit_once("  ") else {
             return Err(format!(
                 "malformed lune flow list line (missing status badge): {trimmed_end:?}"
             ));
         };
+        if flow.trim().is_empty() {
+            return Err(format!(
+                "malformed lune flow list line (missing flow): {trimmed_end:?}"
+            ));
+        }
         let badge = badge_raw.trim();
         if badge.is_empty() {
             return Err(format!(
