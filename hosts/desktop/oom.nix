@@ -21,20 +21,29 @@ in {
       services =
         lib.genAttrs [
           "wayland-wm@" # UWSM starts Hyprland here. Waybar is its child.
+          "wayland-session-bindpid@" # UWSM ends the session if this exits.
           "swaync"
           "dbus-broker"
+          "gcr-ssh-agent"
           "pipewire"
           "pipewire-pulse"
           "wireplumber"
           "xdg-desktop-portal"
           "xdg-desktop-portal-gtk"
           "xdg-desktop-portal-hyprland"
+          "xdg-document-portal"
+          "xdg-permission-store"
         ] (name: {
           overrideStrategy = "asDropin";
           # These units come from the packages. Don't replace the session
           # PATH with NixOS's minimal service PATH by adding a drop-in.
-          enableDefaultPath = lib.mkIf (name == "swaync" || lib.hasPrefix "xdg-desktop-portal" name) false;
-          serviceConfig.OOMScoreAdjust = session;
+          enableDefaultPath = lib.mkIf (name == "swaync" || lib.hasPrefix "xdg-" name) false;
+          serviceConfig = {
+            OOMScoreAdjust = session;
+            # Apps launched directly by Hyprland can share its cgroup.
+            # Losing one must not make systemd stop the whole session.
+            OOMPolicy = lib.mkIf (name == "wayland-wm@") "continue";
+          };
         });
     };
   };
