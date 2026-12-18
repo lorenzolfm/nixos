@@ -5,6 +5,9 @@ notify = [
   "turn-ended",
 ]
 
+[features]
+fast_mode = false
+
 [projects."/home/lorenzo/.config/nixos"]
 trust_level = "trusted"
 
@@ -20,12 +23,18 @@ trust_level = "trusted"
 [projects."/home/lorenzo/Projects/misc/lune"]
 trust_level = "trusted"
 
+[projects."/home/lorenzo/Projects/misc/hohoyou"]
+trust_level = "trusted"
+
+[projects."/home/lorenzo/Projects/misc/garimpo"]
+trust_level = "trusted"
+
 [tui]
 screen_reader_detection_done = true
 
 [tui.model_availability_nux]
 "gpt-5.5" = 4
-"gpt-6.1-sol" = 1
+"gpt-6.1-sol" = 4
 
 [hooks.state]
 
