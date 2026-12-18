@@ -39,17 +39,3 @@ tracks, so `git add` a new file before checking it.
 
 Every Monday, `update-flake-lock.yml` opens a pull request for `flake.lock`, and `update.yml` one
 each for Neovim's plugins and the installed skills.
-
-## MacBook CI worker
-
-The personal Mac opts in when `hosts/macbook/secrets.yaml` contains the encrypted
-`garimpo-worker-token` key. Before pairing, the worker gRPC port at
-`garimpo.tail174781.ts.net:50051` must be reachable over Tailscale.
-
-Lorenzo creates a pairing token for machine `macbook`, adds it with sops and runs
-`sudo darwin-rebuild switch`. The launch agent checks every five minutes for AC
-power, ten minutes of idle time and less than 85% disk use. Once eligible it pairs
-and takes one job at a time. Check for `macbook` on Garimpo's Machines page.
-The agent rechecks every 15 seconds and stops when the Mac becomes busy or switches
-to battery. It reuses its credential in `~/Library/Application Support/garimpo-worker`
-on subsequent starts. Keep the sops entry in place while the worker is enabled.
