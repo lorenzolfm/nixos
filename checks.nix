@@ -221,6 +221,36 @@ in
   {
     inherit formatting;
 
+    # Exercise the Mac's launch wrapper without the private flake or a token.
+    garimpo-gate = let
+      available = pkgs.writeShellScript "available" ''
+        [[ -f available && ! -f started ]]
+      '';
+      worker = pkgs.writeShellApplication {
+        name = "test-worker";
+        text = ''
+          trap 'touch stopped; exit 0' TERM
+          printf '%s\n' "$@" > arguments
+          touch started
+          while true; do sleep 0.05; done
+        '';
+      };
+      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker;};
+    in
+      gate "garimpo-gate" [pkgs.coreutils] ''
+        args=(run --state-dir "Application Support" --token-file /run/secrets/example)
+        launch() {
+          timeout 10 ${lib.getExe wrapper} "''${args[@]}" \
+            --gate-cmd ${available} --gate-interval-secs 0.05 --hysteresis-secs 600
+        }
+        launch
+        test ! -e started
+        touch available
+        launch
+        test -e stopped
+        printf '%s\n' "''${args[@]}" | diff - arguments
+      '';
+
     # Stow linked everything under home/; Home Manager links only what
     # hosts/common/home-links.nix lists.
     home-links = gate "home-links" [] ''

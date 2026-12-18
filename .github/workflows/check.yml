@@ -28,7 +28,7 @@ jobs:
           - host: nixos
             attr: nixosConfigurations.nixos.config.system.build.toplevel
           - host: macbook
-            attr: darwinConfigurations.macbook.system
+            attr: darwinConfigurations.macbook-public.system
           - host: work-macbook
             attr: darwinConfigurations.work-macbook.system
     name: eval ${{ matrix.host }}

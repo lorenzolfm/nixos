@@ -163,11 +163,14 @@
             ]
             ++ hostModules;
         };
-    in {
-      macbook = mkDarwin [
+      macbookModules = [
         ./hosts/macbook/configuration.nix
         sops-nix.darwinModules.sops
       ];
+    in {
+      macbook = mkDarwin (macbookModules ++ [./hosts/macbook/garimpo.nix]);
+      # Public CI has no read access to the worker's private flake.
+      macbook-public = mkDarwin macbookModules;
       work-macbook = mkDarwin [./hosts/work-macbook/configuration.nix];
     };
   };
