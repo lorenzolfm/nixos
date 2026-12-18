@@ -72,10 +72,17 @@ diff --git a/worker/src/secrets.rs b/worker/src/secrets.rs
 index 7c0dcf4..4f2e7ca 100644
 --- a/worker/src/secrets.rs
 +++ b/worker/src/secrets.rs
-@@ -817,2 +817,4 @@ impl ScrubbedEnv {
+@@ -819,5 +819,10 @@ impl ScrubbedEnv {
          if include_nix_vars {
-+            // Retain only the workstation limits, never host tokens or other Nix settings.
-+            vars.insert("NIX_CONFIG".to_owned(), env!("GARIMPO_NIX_LIMITS").to_owned());
++            let mut settings = env!("GARIMPO_NIX_LIMITS").to_owned();
+             if let Some(config) = &runtime.nix_config {
+-                vars.insert("NIX_CONFIG".to_owned(), config.clone());
++                settings.push_str(&config.replace(
++                    "http://garimpo.default.svc.cluster.local:8083/",
++                    "https://garimpo-cache.tail174781.ts.net/",
++                ));
+             }
++            vars.insert("NIX_CONFIG".to_owned(), settings);
              if let Some(nix_remote) = &runtime.nix_remote {
 @@ -1223,2 +1225,3 @@ mod tests {
          );
