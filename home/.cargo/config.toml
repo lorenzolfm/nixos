@@ -7,7 +7,10 @@
 # unsafe with parallel worktrees: Cargo's mtime freshness check collides on
 # identical package name/version (causing one worktree to execute another's
 # binary) and locks the directory across parallel flows.
-rustc-wrapper = "sccache"
+# An absolute path, since this file is a static link: tools that run Cargo with
+# a minimal PATH (Nix writeShellApplication wrappers, launchd jobs) cannot find
+# a bare "sccache". Every host installs sccache in hosts/common.
+rustc-wrapper = "/run/current-system/sw/bin/sccache"
 # Incremental compilation writes 10-12 GiB of target/debug/incremental per
 # worktree and forces sccache to skip caching every incremental rustc call.
 # Disabling it removes incremental/ bloat and lets sccache share compiled
