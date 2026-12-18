@@ -5,7 +5,7 @@
   lib,
   ...
 }: let
-  # sops-nix validates keys at build time. Enable the agent only once its
+  # sops-nix validates keys at build time. Enable the daemon only once its
   # encrypted pairing token has been added to this host.
   hasToken =
     lib.any (lib.hasPrefix "garimpo-worker-token: ENC[")
@@ -15,7 +15,8 @@ in {
     defaultSopsFile = ./secrets.yaml;
     age.sshKeyPaths = ["/etc/ssh/ssh_host_ed25519_key"];
     secrets.garimpo-worker-token = lib.mkIf hasToken {
-      owner = config.system.primaryUser;
+      owner = config.services.garimpo-worker.user;
+      group = config.services.garimpo-worker.group;
       mode = "0400";
     };
   };

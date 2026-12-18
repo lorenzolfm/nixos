@@ -5,6 +5,7 @@
 {
   pkgs,
   formatting,
+  garimpoSrc,
 }: let
   inherit (pkgs) lib;
 
@@ -221,34 +222,73 @@ in
   {
     inherit formatting;
 
+    # Detect patch drift even on Linux and before the Mac has a pairing token.
+    garimpo-worker-patch = pkgs.applyPatches {
+      name = "garimpo-worker-patched";
+      src = garimpoSrc;
+      patches = [./hosts/macbook/garimpo-worker.patch];
+      patchFlags = ["-p1" "--fuzz=0"];
+    };
+
     # Exercise the Mac's launch wrapper with a stand-in worker and no token.
     garimpo-gate = let
       available = pkgs.writeShellScript "available" ''
-        [[ -f available && ! -f started ]]
+        [[ -f available && (! -f started || -f lose-network) ]]
+      '';
+      tailscale = pkgs.writeShellApplication {
+        name = "tailscale";
+        text = ''
+          [[ "$*" == "status --json" ]]
+          if [[ -f started && -f lose-network ]]; then exit 1; fi
+          cat status.json
+        '';
+      };
+      ifconfig = pkgs.writeShellScript "ifconfig" ''
+        cat interfaces
       '';
       worker = pkgs.writeShellApplication {
         name = "test-worker";
         text = ''
           trap 'touch stopped; exit 0' TERM
+          [[ "$GARIMPO_TS_LOCAL" == 100.64.0.1 && "$GARIMPO_TS_INTERFACE" == utun5 ]]
           printf '%s\n' "$@" > arguments
           touch started
           while true; do sleep 0.05; done
         '';
       };
-      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker;};
+      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker tailscale ifconfig;};
     in
       gate "garimpo-gate" [pkgs.coreutils] ''
         args=(run --state-dir "Application Support" --token-file /run/secrets/example)
         launch() {
           timeout 10 ${lib.getExe wrapper} "''${args[@]}" \
-            --gate-cmd ${available} --gate-interval-secs 0.05 --hysteresis-secs 600
+            --server http://garimpo.example:50051 --gate-cmd ${available} --gate-interval-secs 0.05 --hysteresis-secs 600
         }
+        echo '{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},
+          "Peer":{"key":{"DNSName":"garimpo.example.","Online":true,"TailscaleIPs":["100.64.0.2"]}}}' > online
+        printf 'utun2: flags\n  inet 100.64.0.3\nen0: flags\n  inet 100.64.0.1\n' > interfaces
+        cp online status.json
+        touch available
+        launch
+        test ! -e started
+        printf 'utun5: flags\n  inet 100.64.0.1 --> 100.64.0.1\n' >> interfaces
+        for change in 's/Running/Stopped/' 's/garimpo/other/' 's/true/false/' 's/100.64.0.2/192.0.2.1/'; do
+          sed "$change" online > status.json
+          launch
+          test ! -e started
+        done
+        cp online status.json
+        rm available
         launch
         test ! -e started
         touch available
         launch
         test -e stopped
-        printf '%s\n' "''${args[@]}" | diff - arguments
+        printf '%s\n' "''${args[@]}" --server http://100.64.0.2:50051 | diff - arguments
+        rm started stopped
+        touch lose-network
+        launch
+        test -e stopped
       '';
 
     # Stow linked everything under home/; Home Manager links only what

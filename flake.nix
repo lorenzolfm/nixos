@@ -96,6 +96,7 @@
     checks = forAllSystems (
       system:
         import ./checks.nix {
+          garimpoSrc = garimpo.packages.aarch64-darwin.garimpo-worker.src;
           pkgs = nixpkgs.legacyPackages.${system};
           formatting = treefmt.${system}.config.build.check self;
         }
