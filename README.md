@@ -43,10 +43,8 @@ each for Neovim's plugins and the installed skills.
 ## MacBook CI worker
 
 The personal Mac opts in when `hosts/macbook/secrets.yaml` contains the encrypted
-`garimpo-worker-token` key. Before pairing, Nix needs read access to the private
-`lorenzolfm/garimpo` repo (see `hosts/common/github-token.nix`), and the worker gRPC
-port at `garimpo.tail174781.ts.net:50051` must be reachable over Tailscale. Public CI
-evaluates `macbook-public`, which omits the private worker module.
+`garimpo-worker-token` key. Before pairing, the worker gRPC port at
+`garimpo.tail174781.ts.net:50051` must be reachable over Tailscale.
 
 Lorenzo creates a pairing token for machine `macbook`, adds it with sops and runs
 `sudo darwin-rebuild switch`. The launch agent checks every five minutes for AC

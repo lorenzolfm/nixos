@@ -46,6 +46,11 @@
     nix-homebrew.url = "github:zhaofengli-wip/nix-homebrew/main";
 
     # Mine
+    garimpo = {
+      url = "github:lorenzolfm/garimpo";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
+    };
     wt = {
       url = "github:lorenzolfm/wt";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -71,6 +76,7 @@
     rust-overlay,
     sops-nix,
     llm-agents,
+    garimpo,
     wt,
     lune,
     ...
@@ -126,6 +132,7 @@
               configurationRevision
               rust-overlay
               llm-agents
+              garimpo
               wt
               lune
               ;
@@ -163,14 +170,11 @@
             ]
             ++ hostModules;
         };
-      macbookModules = [
+    in {
+      macbook = mkDarwin [
         ./hosts/macbook/configuration.nix
         sops-nix.darwinModules.sops
       ];
-    in {
-      macbook = mkDarwin (macbookModules ++ [./hosts/macbook/garimpo.nix]);
-      # Public CI has no read access to the worker's private flake.
-      macbook-public = mkDarwin macbookModules;
       work-macbook = mkDarwin [./hosts/work-macbook/configuration.nix];
     };
   };

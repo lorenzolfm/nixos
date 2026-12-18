@@ -106,6 +106,21 @@
     },
     "crane": {
       "locked": {
+        "lastModified": 1793836618,
+        "narHash": "sha256-TREenflwEjxOSq292FYwbc3kEm7TDRtXCZRNWEdjBmg=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "79fd63528501446749c09f08cad486a58c7d173e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
+    "crane_2": {
+      "locked": {
         "lastModified": 1792350552,
         "narHash": "sha256-292lvpvxTGKryKxh3/3tcIVi85CwYGdl4oOi113Sob8=",
         "owner": "ipetkov",
@@ -119,7 +134,7 @@
         "type": "github"
       }
     },
-    "crane_2": {
+    "crane_3": {
       "locked": {
         "lastModified": 1787326676,
         "narHash": "sha256-lWhBbBvC05/xwivKBBiM2YNizpmgqCgyOIzomvRuwxs=",
@@ -249,6 +264,30 @@
         "type": "indirect"
       }
     },
+    "garimpo": {
+      "inputs": {
+        "crane": "crane",
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": [
+          "rust-overlay"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797548552,
+        "narHash": "sha256-XbYGcjn6xGe0xORlba4BdlIB/eTkEd8PkyzHpxY3LGE=",
+        "owner": "lorenzolfm",
+        "repo": "garimpo",
+        "rev": "ae66210830cae14103d74d0438f5724f1b95c68b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "lorenzolfm",
+        "repo": "garimpo",
+        "type": "github"
+      }
+    },
     "ghostty": {
       "flake": false,
       "locked": {
@@ -310,7 +349,7 @@
     "lune": {
       "inputs": {
         "advisory-db": "advisory-db",
-        "crane": "crane",
+        "crane": "crane_2",
         "ghostty": "ghostty",
         "nixpkgs": [
           "nixpkgs"
@@ -491,6 +530,7 @@
       "inputs": {
         "claude-code": "claude-code",
         "darwin": "darwin",
+        "garimpo": "garimpo",
         "home-manager": "home-manager",
         "llm-agents": "llm-agents",
         "lune": "lune",
@@ -661,7 +701,7 @@
     },
     "wt": {
       "inputs": {
-        "crane": "crane_2",
+        "crane": "crane_3",
         "flake-parts": "flake-parts_3",
         "nixpkgs": [
           "nixpkgs"

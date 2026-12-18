@@ -221,7 +221,7 @@ in
   {
     inherit formatting;
 
-    # Exercise the Mac's launch wrapper without the private flake or a token.
+    # Exercise the Mac's launch wrapper with a stand-in worker and no token.
     garimpo-gate = let
       available = pkgs.writeShellScript "available" ''
         [[ -f available && ! -f started ]]
