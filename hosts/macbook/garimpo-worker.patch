@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 8b0534d..8d21156 100644
+index 8b0534d2..8d211562 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1034,2 +1034,3 @@ dependencies = [
@@ -7,7 +7,7 @@ index 8b0534d..8d21156 100644
 + "hyper-util",
   "project_config",
 diff --git a/worker/Cargo.toml b/worker/Cargo.toml
-index c95deef..78c2875 100644
+index c95deef4..78c2875a 100644
 --- a/worker/Cargo.toml
 +++ b/worker/Cargo.toml
 @@ -12,2 +12,3 @@ artifacts = { workspace = true }
@@ -15,7 +15,7 @@ index c95deef..78c2875 100644
 +hyper-util = { workspace = true, features = ["client-legacy"] }
  project_config = { workspace = true }
 diff --git a/worker/src/agent.rs b/worker/src/agent.rs
-index d6159ba..675ec3f 100644
+index a04daa78..cb94870f 100644
 --- a/worker/src/agent.rs
 +++ b/worker/src/agent.rs
 @@ -54,2 +54,3 @@ pub enum Error {
@@ -26,7 +26,7 @@ index d6159ba..675ec3f 100644
              },
 +            Self::Tailnet => f.write_str("missing Tailscale interface or local address"),
              Self::Endpoint(error) => write!(f, "invalid --server: {error}"),
-@@ -835,2 +837,10 @@ pub async fn serve_with_runtime(
+@@ -834,2 +836,10 @@ pub async fn serve_with_runtime(
          crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
 +    // Bind every connection, including reconnects, to the tunnel and its local IP.
 +    let interface = std::env::var("GARIMPO_TS_INTERFACE").map_err(|_| Error::Tailnet)?;
@@ -37,7 +37,7 @@ index d6159ba..675ec3f 100644
 +    connector.set_keepalive(Some(KEEPALIVE));
 +    connector.set_nodelay(true);
      let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
-@@ -838,6 +848,5 @@ pub async fn serve_with_runtime(
+@@ -837,6 +847,5 @@ pub async fn serve_with_runtime(
          .connect_timeout(CONNECT_TIMEOUT)
 -        .tcp_keepalive(Some(KEEPALIVE))
          .http2_keep_alive_interval(KEEPALIVE)
@@ -46,10 +46,10 @@ index d6159ba..675ec3f 100644
 +        .connect_with_connector_lazy(connector);
      let bearer = credential(&options, &channel, probe).await?;
 diff --git a/worker/src/job.rs b/worker/src/job.rs
-index 1acb945..1537224 100644
+index 3f4a2b0e..8e1da9d1 100644
 --- a/worker/src/job.rs
 +++ b/worker/src/job.rs
-@@ -4593,2 +4593,18 @@ pub async fn run(
+@@ -4690,2 +4690,18 @@ pub async fn run(
  ) {
 +    // Release the idle-sleep assertion on every return, or if the worker dies.
 +    let _awake = match tokio::process::Command::new("/usr/bin/caffeinate")
@@ -69,19 +69,43 @@ index 1acb945..1537224 100644
 +    };
      run_with_backend(context, assignment, context.client.clone()).await;
 diff --git a/worker/src/secrets.rs b/worker/src/secrets.rs
-index 7c0dcf4..4f2e7ca 100644
+index f15af17c..2e8d2b93 100644
 --- a/worker/src/secrets.rs
 +++ b/worker/src/secrets.rs
-@@ -817,2 +817,4 @@ impl ScrubbedEnv {
+@@ -819,5 +819,9 @@ impl ScrubbedEnv {
          if include_nix_vars {
-+            // Retain only the workstation limits, never host tokens or other Nix settings.
-+            vars.insert("NIX_CONFIG".to_owned(), env!("GARIMPO_NIX_LIMITS").to_owned());
+-            if let Some(config) = &runtime.nix_config {
+-                vars.insert("NIX_CONFIG".to_owned(), config.clone());
+-            }
++            // Keep the workstation limits ahead of the leased cache settings, never host tokens.
++            let limits = env!("GARIMPO_NIX_LIMITS");
++            let config = match &runtime.nix_config {
++                Some(config) => format!("{limits}\n{config}"),
++                None => limits.to_owned(),
++            };
++            vars.insert("NIX_CONFIG".to_owned(), config);
              if let Some(nix_remote) = &runtime.nix_remote {
-@@ -1223,2 +1225,3 @@ mod tests {
+@@ -1228,2 +1232,3 @@ mod tests {
          );
 +        assert_eq!(with_nix.vars()["NIX_CONFIG"], env!("GARIMPO_NIX_LIMITS"));
          let without_nix = crate::secrets::ScrubbedEnv::build(
-@@ -1232,2 +1235,3 @@ mod tests {
+@@ -1237,2 +1242,19 @@ mod tests {
          assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
 +        assert!(!without_nix.vars().contains_key("NIX_CONFIG"));
++        let leased = crate::secrets::WorkerRuntimeEnv {
++            nix_config: Some("extra-substituters = http://cache".to_owned()),
++            ..runtime
++        };
++        let with_cache = crate::secrets::ScrubbedEnv::build(
++            &leased,
++            std::path::Path::new("/tmp/home"),
++            std::path::Path::new("/tmp/tmp"),
++            &std::collections::BTreeMap::new(),
++            &[],
++            true,
++        );
++        assert_eq!(
++            with_cache.vars()["NIX_CONFIG"],
++            format!("{}\nextra-substituters = http://cache", env!("GARIMPO_NIX_LIMITS"))
++        );
      }
