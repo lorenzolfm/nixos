@@ -1,5 +1,5 @@
 model = "gpt-6.3-astra"
-model_reasoning_effort = "high"
+model_reasoning_effort = "medium"
 notify = [
   "/Users/lorenzo/.codex/computer-use/Codex Computer Use.app/Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient",
   "turn-ended",
