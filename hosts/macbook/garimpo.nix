@@ -67,7 +67,10 @@ in {
     availabilityGate = {
       enable = true;
       requireAcPower = true;
-      minIdleSeconds = 600;
+      # The Moonlander shared with the desktop keeps resetting the Mac's HID
+      # idle time, so an idle gate never opens. Jobs keep the workstation
+      # preset's background QoS, nice 19 and Nix caps instead.
+      minIdleSeconds = null;
     };
 
     package = import ./gated-worker.nix {
