@@ -46,6 +46,11 @@
     nix-homebrew.url = "github:zhaofengli-wip/nix-homebrew/main";
 
     # Mine
+    garimpo = {
+      url = "github:lorenzolfm/garimpo";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
+    };
     wt = {
       url = "github:lorenzolfm/wt";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -71,6 +76,7 @@
     rust-overlay,
     sops-nix,
     llm-agents,
+    garimpo,
     wt,
     lune,
     ...
@@ -90,6 +96,7 @@
     checks = forAllSystems (
       system:
         import ./checks.nix {
+          garimpoSrc = garimpo.packages.aarch64-darwin.garimpo-worker.src;
           pkgs = nixpkgs.legacyPackages.${system};
           formatting = treefmt.${system}.config.build.check self;
         }
@@ -126,6 +133,7 @@
               configurationRevision
               rust-overlay
               llm-agents
+              garimpo
               wt
               lune
               ;
