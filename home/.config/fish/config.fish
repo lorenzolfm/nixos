@@ -80,6 +80,12 @@ function __kube_autoselect --on-variable PWD
 end
 __kube_autoselect
 
+# Codex's garimpo MCP token (write scope, minted per machine). Absent on a host
+# that has none. Read once per shell, so a replaced token needs a new shell.
+if test -r ~/.config/garimpo-mcp/codex.token
+    set -gx GARIMPO_MCP_TOKEN (cat ~/.config/garimpo-mcp/codex.token)
+end
+
 function y
     set tmp (mktemp -t "yazi-cwd.XXXXXX")
     yazi $argv --cwd-file="$tmp"
