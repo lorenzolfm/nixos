@@ -38,8 +38,9 @@
     stateVersion = 6;
   };
 
-  # Minutes of inactivity, same on battery and charger. nix-darwin applies this
-  # through systemsetup with its output silenced, so check `pmset -g custom`.
+  # Minutes of inactivity. nix-darwin applies this through systemsetup with its
+  # output silenced, and on macbook it set computer sleep for the charger only,
+  # so check `pmset -g custom`. macbook sets its own computer sleep per source.
   power.sleep = {
     display = 30;
     computer = 60;
