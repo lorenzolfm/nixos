@@ -2,7 +2,6 @@
 {
   imports = [
     ../darwin/configuration.nix
-    ../common/attic.nix
     ../common/colab-llm.nix
     ./garimpo.nix
     ./linux-builder.nix

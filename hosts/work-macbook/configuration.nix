@@ -1,5 +1,5 @@
-# The work Mac. Everything both Macs share is in ../darwin. No linux-builder,
-# attic or sops here, and none of the personal casks.
+# The work Mac. Everything both Macs share is in ../darwin. No linux-builder or
+# sops here, and none of the personal casks.
 {
   lib,
   pkgs,

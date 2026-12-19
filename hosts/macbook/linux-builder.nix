@@ -1,5 +1,4 @@
-# An aarch64-linux NixOS VM that builds for the Mac's nix-daemon, so cache-push
-# (hosts/common/attic.nix) can also push lune's aarch64-linux check.
+# An aarch64-linux NixOS VM that builds for the Mac's nix-daemon.
 #
 # The stock builder (1 core, 3 GiB) came first, since cache.nixos.org holds it
 # and a configured one has to be built on aarch64-linux. This one is built by
@@ -12,6 +11,7 @@
     enable = true;
     maxJobs = 2;
     config = {
+      imports = [../common/garimpo-cache.nix];
       virtualisation = {
         cores = 8;
         darwin-builder.memorySize = 10 * 1024;
