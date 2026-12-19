@@ -66,7 +66,7 @@ in {
     maxConcurrency = 1;
     availabilityGate = {
       enable = true;
-      requireAcPower = true;
+      requireAcPower = false;
       # The Moonlander shared with the desktop keeps resetting the Mac's HID
       # idle time, so an idle gate never opens. Jobs keep the workstation
       # preset's background QoS, nice 19 and Nix caps instead.
