@@ -10,8 +10,14 @@
 #     > ~/.config/nix/github-token.conf)
 #
 # The `!` makes a missing file no error, so a host without one still builds.
-{config, ...}: {
-  nix.extraOptions = ''
-    !include ${config.users.users.lorenzo.home}/.config/nix/github-token.conf
+#
+# It is included from the user's nix.conf, never the system's: Nix drops the
+# whole system nix.conf, experimental-features included, for any user who
+# cannot enter this home, such as Garimpo's worker account on the MacBook.
+{config, ...}: let
+  home = config.users.users.lorenzo.home;
+in {
+  home-manager.users.lorenzo.xdg.configFile."nix/nix.conf".text = ''
+    !include ${home}/.config/nix/github-token.conf
   '';
 }

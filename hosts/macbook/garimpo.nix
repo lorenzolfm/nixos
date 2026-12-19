@@ -56,16 +56,21 @@ in {
     mode = "daemon";
     user = account;
     group = account;
-    stateDir = "/var/lib/garimpo-worker";
+    # /var is a symlink to /private/var. Jobs run under this path, and some builds
+    # (askama in uniffi_bindgen) break when it is not canonical.
+    stateDir = "/private/var/lib/garimpo-worker";
     environment.HOME = cfg.stateDir;
-    serverUrl = "http://garimpo.tail174781.ts.net:50051";
+    serverUrl = "http://garimpo-grpc.tail174781.ts.net:50051";
     name = "macbook";
     labels = ["macbook" "aarch64-darwin"];
     maxConcurrency = 1;
     availabilityGate = {
       enable = true;
-      requireAcPower = true;
-      minIdleSeconds = 600;
+      requireAcPower = false;
+      # The Moonlander shared with the desktop keeps resetting the Mac's HID
+      # idle time, so an idle gate never opens. Jobs keep the workstation
+      # preset's background QoS, nice 19 and Nix caps instead.
+      minIdleSeconds = null;
     };
 
     package = import ./gated-worker.nix {
