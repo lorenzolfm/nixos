@@ -235,18 +235,30 @@ in
     # Exercise the Mac's launch wrapper with a stand-in worker and no token.
     garimpo-gate = let
       available = pkgs.writeShellScript "available" ''
-        [[ -f available && (! -f started || -f lose-network) ]]
+        [[ -f available ]] || exit 1
+        [[ -f started ]] || exit 0
+        # Stay open long enough to see a brief outage end.
+        if [[ -f flaky ]]; then (( $(wc -l < flaky) < 8 )); exit; fi
+        [[ -f lose-network || -f move ]]
       '';
       tailscale = pkgs.writeShellApplication {
         name = "tailscale";
         text = ''
           [[ "$*" == "status --json" ]]
           if [[ -f started && -f lose-network ]]; then exit 1; fi
+          if [[ -f started && -f move ]]; then exec sed 's/100.64.0.2/100.64.0.9/' status.json; fi
+          if [[ -f started && -f flaky ]]; then
+            echo >> flaky
+            if (( $(wc -l < flaky) <= 4 )); then exit 1; fi
+          fi
           cat status.json
         '';
       };
       ifconfig = pkgs.writeShellScript "ifconfig" ''
         cat interfaces
+      '';
+      logger = pkgs.writeShellScript "logger" ''
+        printf '%s\n' "$*" >> log
       '';
       worker = pkgs.writeShellApplication {
         name = "test-worker";
@@ -258,7 +270,7 @@ in
           while true; do sleep 0.05; done
         '';
       };
-      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker tailscale ifconfig;};
+      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker tailscale ifconfig logger;};
     in
       gate "garimpo-gate" [pkgs.coreutils] ''
         args=(run --state-dir "Application Support" --token-file /run/secrets/example)
@@ -288,9 +300,26 @@ in
         test -e stopped
         printf '%s\n' "''${args[@]}" --server http://100.64.0.2:50051 | diff - arguments
         rm started stopped
+        # One lookup failing is not a reason to stop; failing repeatedly is.
+        rm log
+        touch flaky
+        launch
+        test -e stopped
+        test "$(wc -l < flaky)" -ge 8
+        test "$(grep -c 'tailnet lookup failed' log)" -eq 4
+        grep -q 'stopping: availability gate closed' log
+        rm started stopped flaky log
         touch lose-network
         launch
         test -e stopped
+        test "$(grep -c 'tailnet lookup failed' log)" -eq 5
+        grep -q 'stopping: no tailnet path to garimpo.example:50051' log
+        rm started stopped lose-network log
+        touch move
+        launch
+        test -e stopped
+        grep -q 'stopping: tailnet path changed' log
+        test "$(grep -c 'tailnet lookup failed' log)" -eq 0
       '';
 
     # Stow linked everything under home/; Home Manager links only what

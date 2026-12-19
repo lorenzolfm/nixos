@@ -1,10 +1,13 @@
 # The pinned module passes gate flags the CLI doesn't yet accept. Reuse
 # its gate while running. SIGTERM releases the lease and launchd retries.
+# launchd drops the job's output, so the reason for each stop goes to the
+# system log: log show --last 1d --predicate 'eventMessage CONTAINS "garimpo-gate"'
 {
   pkgs,
   worker,
   tailscale,
   ifconfig ? "/sbin/ifconfig",
+  logger ? "/usr/bin/logger",
 }:
 pkgs.writeShellApplication {
   name = "garimpo-gated-worker";
@@ -22,7 +25,21 @@ pkgs.writeShellApplication {
     done
 
     : "''${gate:?}" "''${interval:?}" "''${server:?}"
-    "$gate" || exit 0
+
+    log() {
+      ${logger} -t garimpo-gate "garimpo-gate: $1" || true
+    }
+    # The gate only says yes or no, so report what it looks at.
+    log_gate() {
+      local disk
+      disk=$(df --output=pcent / | tail -n1 | tr -dc '0-9') || disk=unknown
+      log "$1: availability gate closed (disk at $disk%, or /var/run/garimpo-worker/inhibit exists)"
+    }
+
+    if ! "$gate"; then
+      log_gate "not starting"
+      exit 0
+    fi
 
     # Use the local daemon's peer map, never network DNS. Match the tunnel
     # by its own address so another VPN's utun cannot be selected by order.
@@ -49,22 +66,43 @@ pkgs.writeShellApplication {
       echo "$source $interface $peer"
     }
 
-    binding=$(tailnet) || exit 0
+    if ! binding=$(tailnet); then
+      log "not starting: no tailnet path to $host"
+      exit 0
+    fi
     read -r GARIMPO_TS_LOCAL GARIMPO_TS_INTERFACE peer <<< "$binding"
     export GARIMPO_TS_LOCAL GARIMPO_TS_INTERFACE
     ${pkgs.lib.getExe worker} "''${args[@]}" --server "http://$peer:''${host##*:}" &
     pid=$!
     stop() {
+      log "stopping: $1"
       kill -TERM "$pid" 2>/dev/null || true
       wait "$pid" || true
       exit 0
     }
-    trap stop TERM INT
+    trap 'stop "received a signal"' TERM INT
+    log "started"
+    # A busy Mac can miss the 5-second limit on one lookup, and stopping kills
+    # the running job. The worker's sockets stay bound to the old path meanwhile.
+    misses=0 max_misses=5
     while kill -0 "$pid" 2>/dev/null; do
       sleep "$interval"
-      "$gate" || stop
-      [[ "$(tailnet)" == "$binding" ]] || stop
+      if ! "$gate"; then
+        log_gate "stopping"
+        stop "availability gate closed"
+      fi
+      if current=$(tailnet); then
+        misses=0
+        [[ "$current" == "$binding" ]] || stop "tailnet path changed from $binding to $current"
+      else
+        misses=$((misses + 1))
+        log "tailnet lookup failed ($misses of $max_misses)"
+        (( misses < max_misses )) || stop "no tailnet path to $host"
+      fi
     done
-    wait "$pid"
+    status=0
+    wait "$pid" || status=$?
+    log "worker exited with status $status"
+    exit "$status"
   '';
 }
