@@ -56,12 +56,9 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.rust-overlay.follows = "rust-overlay";
     };
-    # Follows main; `nix flake update lune` to upgrade.
-    lune = {
-      url = "github:lorenzolfm/lune";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
+    # Keep lune's own nixpkgs and rust-overlay pins so luned matches the
+    # package its CI publishes to Garimpo's cache.
+    lune.url = "github:lorenzolfm/lune";
   };
 
   outputs = {
