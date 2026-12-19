@@ -1,5 +1,5 @@
 # The personal Mac. Everything both Macs share is in ../darwin.
-{
+{lib, ...}: {
   imports = [
     ../darwin/configuration.nix
     ../common/colab-llm.nix
@@ -16,6 +16,15 @@
     localHostName = "macbook";
     computerName = "macbook";
   };
+
+  # This Mac runs CI (see garimpo.nix), so it never idles to sleep on the
+  # charger, and waits 60 minutes on battery. power.sleep can't tell the two
+  # apart, and left battery at 1 minute, so set both after it has run.
+  # Closing the lid without an external display still sleeps it.
+  system.activationScripts.postActivation.text = lib.mkAfter ''
+    /usr/bin/pmset -c sleep 0
+    /usr/bin/pmset -b sleep 60
+  '';
 
   programs.ssh.extraConfig = ''
     Host nixos
