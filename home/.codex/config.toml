@@ -118,7 +118,12 @@ enabled = true
 [mcp_servers.node_repl]
 args = []
 command = "/Applications/Nix Apps/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
-env_vars = ["BROWSER_USE_ACCESS_EXECUTOR_ID", "BROWSER_USE_ACCESS_PIPE_PATH", "BROWSER_USE_ACCESS_VERIFYING_IDENTITY", "CODEX_APP_RUNTIME_CLI_PATH"]
+env_vars = [
+  "BROWSER_USE_ACCESS_EXECUTOR_ID",
+  "BROWSER_USE_ACCESS_PIPE_PATH",
+  "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
+  "CODEX_APP_RUNTIME_CLI_PATH",
+]
 startup_timeout_sec = 120
 
 [mcp_servers.node_repl.env]
