@@ -143,3 +143,9 @@ NODE_REPL_LAZY_TRUSTED_WORKER = "0"
 SKY_ENABLE_AUDIO = "1"
 NODE_REPL_ENABLE_AUDIO = "1"
 SKY_AUDIO_MODEL_ALLOWLIST = '["gpt-6.3-astra"]'
+
+# garimpo's MCP server, tailnet only. The token is never in this file: fish
+# loads it into GARIMPO_MCP_TOKEN from ~/.config/garimpo-mcp/codex.token.
+[mcp_servers.garimpo]
+url = "https://garimpo-mcp.tail174781.ts.net/mcp"
+bearer_token_env_var = "GARIMPO_MCP_TOKEN"

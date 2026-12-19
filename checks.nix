@@ -36,6 +36,8 @@
   localSkills = [
     # Interim stand-in for lune's Talk view (lorenzolfm/lune#1172).
     "lune-talk"
+    # Asks garimpo CI through its MCP server; /garimpo in Claude, Codex and agy.
+    "garimpo"
   ];
 
   checkSkills = pkgs.writeShellApplication {
