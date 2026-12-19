@@ -31,8 +31,10 @@
 
   # Only what nixpkgs can't provide yet. mullvad-vpn has no macOS build there,
   # obscura-vpn isn't packaged at all, and spotify is behind the cask version:
-  # installing it from nixpkgs would downgrade it.
+  # installing it from nixpkgs would downgrade it. claude-duet
+  # isn't packaged there either.
   homebrew.casks = [
+    "claude-duet"
     "mullvad-vpn"
     "obscura-vpn"
     "spotify"
