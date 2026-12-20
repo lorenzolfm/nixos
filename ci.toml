@@ -11,6 +11,7 @@ command = [
   "nix",
   "build",
   "-L",
+  "--keep-going",
   "--no-link",
   ".#nixosConfigurations.nixos.config.system.build.toplevel",
 ]
@@ -26,6 +27,7 @@ command = [
   "nix",
   "build",
   "-L",
+  "--keep-going",
   "--no-link",
   ".#darwinConfigurations.macbook.system",
 ]
