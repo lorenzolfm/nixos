@@ -1,4 +1,18 @@
 {pkgs, ...}: {
+  # Steam's Makefile adds its apt repository wherever /etc/apt exists. Garimpo's
+  # Linux builds run without a sandbox in a container that has it, and fail.
+  nixpkgs.overlays = [
+    (_final: prev: {
+      steam-unwrapped = prev.steam-unwrapped.overrideAttrs (old: {
+        postPatch =
+          (old.postPatch or "")
+          + ''
+            substituteInPlace Makefile --replace-fail "if [ -d /etc/apt ]" "if false"
+          '';
+      });
+    })
+  ];
+
   # Also turns on 32-bit graphics, which pulls in the NVIDIA driver's lib32
   # half that Proton and most Windows games need, and the udev rules that
   # let Steam talk to controllers without root.
