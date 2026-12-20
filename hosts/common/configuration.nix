@@ -91,7 +91,7 @@
       pkg-config
       ripgrep
       rust-script
-      sccache
+      (callPackage ../../pkgs/sccache-worktree {})
       sql-formatter
       starship
       svelte-language-server
@@ -110,11 +110,10 @@
       EDITOR = "nvim";
       PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig:${pkgs.postgresql}/lib/pkgconfig";
       LIBRARY_PATH = "${pkgs.postgresql.lib}/lib";
-      # Use sccache across every worktree (declarative store path so tools with a
-      # minimal PATH still find it) and bound its cache (~/.cache/sccache) at 20G
-      # so parallel builds do not fill the root SSD.
-      RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
-      SCCACHE_CACHE_SIZE = "20G";
+      # pkgs/sccache-worktree, at the path home/.cargo/config.toml gives. Not its
+      # store path: sessions keep their environment across rebuilds, and would
+      # keep an old wrapper.
+      RUSTC_WRAPPER = "/run/current-system/sw/bin/sccache";
     };
   };
 
