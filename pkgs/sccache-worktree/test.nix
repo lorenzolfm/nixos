@@ -14,7 +14,7 @@
       printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n%s\n' "$1" "''${2-}" > "$1/Cargo.toml"
       cat > "$1/src/''${3-lib}.rs"
     }
-    printf '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = [".git", "target"]\n' > Cargo.toml
+    printf '[workspace]\nresolver = "2"\nmembers = ["*"]\nexclude = [".git", "migrations", "target"]\n' > Cargo.toml
     echo target > .gitignore
 
     member plain <<< 'pub fn number() -> u32 { 1 }
@@ -25,6 +25,17 @@
       #[proc_macro]
       pub fn dir(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
         format!("{:?}", std::env::var("CARGO_MANIFEST_DIR").unwrap()).parse().unwrap()
+      }
+      /// Like diesel_migrations: the files of a directory, with their names.
+      #[proc_macro]
+      pub fn embed(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+        let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap() + "/../migrations";
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap()
+          .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        let files: String = names.iter()
+          .map(|name| format!("({name:?}, include_str!(\"../../migrations/{name}\")),")).collect();
+        format!("&[{files}]").parse().unwrap()
       }'
     member expanded $'[dependencies]\nmacros.path = "../macros"' <<< 'pub const DIR: &str = macros::dir!();'
     member generated <<< '
@@ -37,6 +48,7 @@
         let out = std::env::var("OUT_DIR").unwrap();
         std::fs::write(format!("{out}/generated.rs"), "const GENERATED: u32 = 1;").unwrap();
         println!("cargo::rustc-env=SET_BY_BUILD_SCRIPT={out}");
+        println!("cargo::rerun-if-changed=build.rs");
       }'
     # Only includes what its build script wrote, like most crates with one.
     member included <<< '
@@ -52,6 +64,14 @@
       }'
     cp generated/build.rs versions/
     member versioned $'[dependencies]\nversions.path = "../versions"' <<< 'pub const NUMBER: u32 = versions::generated!();'
+    mkdir migrations
+    echo one > migrations/1.sql
+    member migrations_embedded $'[dependencies]\nmacros.path = "../macros"' <<< 'pub const FILES: &[(&str, &str)] = macros::embed!();'
+    echo 'fn main() { println!("cargo::rerun-if-changed=../migrations"); }' > migrations_embedded/build.rs
+    member migrate $'[dependencies]\nmigrations_embedded.path = "../migrations_embedded"' main <<< '
+      fn main() {
+        for (name, _) in migrations_embedded::FILES { println!("{name}"); }
+      }'
     member paths $'[dependencies]\nplain.path = "../plain"\nmanifest.path = "../manifest"\noptional.path = "../optional"\nexpanded.path = "../expanded"\ngenerated.path = "../generated"\nincluded.path = "../included"\nversioned.path = "../versioned"' main <<< '
       fn main() {
         assert_eq!(plain::number() + included::NUMBER + generated::NUMBER + versioned::NUMBER, 4);
@@ -116,21 +136,28 @@ in
       expect "$(tail -n +2 <<< "$lines" | grep -c "^$repo/$worktree/")" -eq 5
     }
 
+    # The program a worktree built embeds exactly the migrations it has.
+    own_migrations() {
+      expect "$("$repo/$1/target/debug/migrate")" = "$(ls "$repo/$1/migrations")"
+    }
+
     build first build
     own_paths first
-    expect "$misses" -eq 7
+    own_migrations first
+    expect "$misses" -eq 8
 
     # Made after the server started, and its paths are its own. `plain`,
-    # `included` and `versioned` are hits. So are `expanded` and `generated`, but
-    # they hold a path of `first`, and compile again.
+    # `included`, `versioned` and `migrations_embedded` are hits. So are `expanded`
+    # and `generated`, but they hold a path of `first`, and compile again.
     worktree second
     build second build
     own_paths second
-    expect "$hits" -eq 5
+    own_migrations second
+    expect "$hits" -eq 6
     build first check
     worktree third
     build third check
-    expect "$hits" -eq 5
+    expect "$hits" -eq 6
     own_paths second
 
     # A clone elsewhere shares nothing, as its paths are no sibling's.
@@ -144,7 +171,7 @@ in
     expect "$misses" -eq 0
 
     # `main` compiles incrementally, and caches what it compiles at a commit.
-    echo 'pub fn committed() {}' >> "$repo/first/plain/src/lib.rs"
+    echo 'pub fn committed() {}' | tee -a "$repo/first/plain/src/lib.rs" >> "$repo/first/versioned/src/lib.rs"
     commit "$repo/first"
     worktree main
     build main build
@@ -155,9 +182,56 @@ in
     build fourth build -p plain
     expect "$hits" -eq 1
     expect "$misses" -eq 0
+    # Only the four crates that hold a path compile. `versioned` does not, as its
+    # procedural macro is the same in both.
     build fourth build
     own_paths fourth
+    expect "$misses" -eq 4
     expect -z "$(ls "$repo/fourth/target/debug/incremental")"
+
+    # Only a migration is new in `main`, which must not change what others get for
+    # the commit before.
+    worktree before
+    echo two > "$repo/main/migrations/2.sql"
+    commit "$repo/main"
+    build main build
+    own_migrations main
+    build before build
+    own_migrations before
+    # Nor may a migration come under the name it has elsewhere, or be missing.
+    worktree renamed
+    git -C "$repo/renamed" mv migrations/2.sql migrations/3.sql
+    build renamed build
+    own_migrations renamed
+    echo four > "$repo/renamed/migrations/4.sql"
+    build renamed build
+    own_migrations renamed
+
+    # A hidden worktree shares nothing, as its paths are not searched for.
+    worktree .hidden
+    build .hidden build
+    own_paths .hidden
+    expect "$hits" -eq 0
+
+    # Cargo hears of the .rmeta while rustc still generates code, so that crates
+    # using this one can start.
+    mkdir "$repo/first/target/slow"
+    {
+      for i in $(seq 2000); do
+        echo "pub fn f$i(n: u64) -> u64 { let mut v: Vec<u64> = (0..n).map(|x| x * $i).collect(); v.sort(); v.iter().sum() }"
+      done
+    } > "$repo/first/slow.rs"
+    CARGO_CRATE_NAME=slow CARGO_MANIFEST_DIR="$repo/first" "$RUSTC_WRAPPER" rustc --crate-name slow \
+      --crate-type lib --emit=dep-info,metadata,link --error-format=json --json=artifacts \
+      --out-dir "$repo/first/target/slow" "$repo/first/slow.rs" 2>&1 |
+      while IFS= read -r line; do
+        case "$line" in
+          *.rmeta*) [ -e "$repo/first/target/slow/libslow.rlib" ] || echo early ;;
+        esac
+      done > notified
+    expect "$(cat notified)" = early
+    expect -e "$repo/first/target/slow/libslow.rlib"
+    rm "$repo/first/slow.rs"
 
     # An edit in `main` skips the cache.
     echo 'pub fn edited() {}' >> "$repo/main/plain/src/lib.rs"
