@@ -7,12 +7,17 @@ when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"
 timeout_secs = 3600
+# homelab-2 only knows our cache and cache.nixos.org, and would compile codex.
 command = [
   "nix",
   "build",
   "-L",
   "--keep-going",
   "--no-link",
+  "--extra-substituters",
+  "https://cache.numtide.com?priority=50",
+  "--extra-trusted-public-keys",
+  "niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=",
   ".#nixosConfigurations.nixos.config.system.build.toplevel",
 ]
 

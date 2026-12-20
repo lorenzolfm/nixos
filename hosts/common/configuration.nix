@@ -28,8 +28,10 @@
       "flakes"
     ];
     extra-substituters = [
-      # Prebuilt llm-agents packages (antigravity-cli, codex, pi).
-      "https://cache.numtide.com"
+      # Prebuilt llm-agents packages (antigravity-cli, codex, pi). Ask it after
+      # cache.nixos.org (priority 40), which has most of the rest too: garimpo
+      # uploads every path that cache.nixos.org has not signed.
+      "https://cache.numtide.com?priority=50"
     ];
     extra-trusted-public-keys = [
       "niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g="
