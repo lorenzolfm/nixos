@@ -5,6 +5,7 @@
     ./hardware-configuration.nix
     ./backup.nix
     ./disk-cleanup.nix
+    ./garimpo.nix
     ./oom.nix
     ./rebuild-drift.nix
     ./scb-repo.nix

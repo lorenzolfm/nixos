@@ -5,7 +5,7 @@
 {
   pkgs,
   formatting,
-  garimpoSrc,
+  garimpo,
 }: let
   inherit (pkgs) lib;
 
@@ -227,7 +227,7 @@ in
     # Detect patch drift even on Linux and before the Mac has a pairing token.
     garimpo-worker-patch = pkgs.applyPatches {
       name = "garimpo-worker-patched";
-      src = garimpoSrc;
+      src = garimpo.packages.aarch64-darwin.garimpo-worker.src;
       patches = [./hosts/macbook/garimpo-worker.patch];
       patchFlags = ["-p1" "--fuzz=0"];
     };
@@ -505,4 +505,5 @@ in
   }
   // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
     desktop-oom = import ./hosts/desktop/oom-test.nix {inherit pkgs;};
+    desktop-garimpo = import ./hosts/desktop/garimpo-test.nix {inherit pkgs garimpo;};
   }

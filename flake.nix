@@ -93,7 +93,7 @@
     checks = forAllSystems (
       system:
         import ./checks.nix {
-          garimpoSrc = garimpo.packages.aarch64-darwin.garimpo-worker.src;
+          inherit garimpo;
           pkgs = nixpkgs.legacyPackages.${system};
           formatting = treefmt.${system}.config.build.check self;
         }
@@ -109,6 +109,7 @@
           configurationRevision
           rust-overlay
           llm-agents
+          garimpo
           wt
           lune
           ;
