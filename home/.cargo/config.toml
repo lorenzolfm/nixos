@@ -2,19 +2,20 @@
 # Repo-local .cargo/config.toml stays git-tracked and clean.
 
 [build]
-# Shared content-addressed compiler cache across every worktree (capped at 20G
-# by SCCACHE_CACHE_SIZE). A shared CARGO_TARGET_DIR or CARGO_BUILD_BUILD_DIR is
-# unsafe with parallel worktrees: Cargo's mtime freshness check collides on
-# identical package name/version (causing one worktree to execute another's
-# binary) and locks the directory across parallel flows.
+# One compiler cache for every worktree, through pkgs/sccache-worktree: a crate
+# compiled in one worktree is a hit in the others of its repo. A shared
+# CARGO_TARGET_DIR or CARGO_BUILD_BUILD_DIR is unsafe with parallel worktrees:
+# Cargo's mtime freshness check collides on identical package name/version
+# (causing one worktree to execute another's binary) and locks the directory
+# across parallel flows.
 # An absolute path, since this file is a static link: tools that run Cargo with
 # a minimal PATH (Nix writeShellApplication wrappers, launchd jobs) cannot find
-# a bare "sccache". Every host installs sccache in hosts/common.
+# a bare "sccache". Every host installs it in hosts/common.
 rustc-wrapper = "/run/current-system/sw/bin/sccache"
 # Incremental compilation writes 10-12 GiB of target/debug/incremental per
-# worktree and forces sccache to skip caching every incremental rustc call.
-# Disabling it removes incremental/ bloat and lets sccache share compiled
-# crates across worktrees. Override per-command with CARGO_INCREMENTAL=1.
+# worktree, and its crates come from the cache only when `main` compiled them at
+# a commit. So it is off here, and the wrapper turns it on in the worktree called
+# `main`. Elsewhere, turn it on per command with CARGO_INCREMENTAL=1.
 incremental = false
 
 [profile.dev]
