@@ -102,6 +102,13 @@ in
 
       machine.wait_until_succeeds("systemctl --user -M lorenzo@ is-active swayidle.service")
 
+      with subtest("A switch starts swayidle in a session already running"):
+          user = "systemctl --user -M lorenzo@"
+          machine.succeed(f"{user} stop swayidle.service")
+          # What switch-to-configuration does with each active target.
+          machine.succeed(f"{user} start default.target")
+          machine.wait_until_succeeds(f"{user} is-active swayidle.service", timeout=60)
+
       with subtest("Nothing runs while the desktop is in use"):
           machine.send_key("a")
           machine.wait_until_succeeds(f"{hint} | not'")

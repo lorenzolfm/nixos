@@ -506,4 +506,28 @@ in
   // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
     desktop-oom = import ./hosts/desktop/oom-test.nix {inherit pkgs;};
     desktop-garimpo = import ./hosts/desktop/garimpo-test.nix {inherit pkgs garimpo;};
+
+    # A worker that ignores SIGTERM and a gate that hangs must not keep it running.
+    desktop-garimpo-stop = let
+      wrapper = import ./hosts/desktop/gated-worker.nix {
+        inherit pkgs;
+        worker = pkgs.writeShellScriptBin "garimpo-worker" ''
+          trap "" TERM
+          touch started
+          while true; do sleep 0.1; done
+        '';
+        stopTimeoutSeconds = 1;
+        gateTimeoutSeconds = 1;
+      };
+      closed = pkgs.writeShellScript "closed-gate" "exit 1";
+      hung = pkgs.writeShellScript "hung-gate" "sleep infinity";
+    in
+      gate "desktop-garimpo-stop" [pkgs.coreutils] ''
+        for gate_command in ${closed} ${hung}; do
+          rm -f started
+          timeout 20 ${lib.getExe wrapper} \
+            --gate-cmd "$gate_command" --gate-interval-secs 1 --hysteresis-secs 600
+          test -e started
+        done
+      '';
   }

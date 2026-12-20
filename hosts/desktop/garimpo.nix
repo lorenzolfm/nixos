@@ -86,6 +86,7 @@ in {
 
     package = import ./gated-worker.nix {
       inherit pkgs;
+      stopTimeoutSeconds = cfg.timeoutStopSec;
       worker = garimpo.packages.${pkgs.stdenv.hostPlatform.system}.garimpo-worker;
     };
   };
@@ -97,11 +98,14 @@ in {
   # Hyprland doesn't tell logind when it is idle. swayidle does, and takes it
   # back on the first input, when it starts and when it stops. GNOME sets the
   # hint itself.
+  #
+  # A switch doesn't start new units of graphical-session.target, which refuses
+  # manual starts. default.target brings swayidle into a session already running.
   systemd.user.services.swayidle = lib.mkIf cfg.enable {
     description = "Tell logind when the Hyprland session is idle";
     partOf = ["graphical-session.target"];
     after = ["graphical-session.target"];
-    wantedBy = ["graphical-session.target"];
+    wantedBy = ["graphical-session.target" "default.target"];
     unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=Hyprland";
     serviceConfig = {
       ExecStart = "${lib.getExe pkgs.swayidle} -w idlehint ${toString idleSeconds}";

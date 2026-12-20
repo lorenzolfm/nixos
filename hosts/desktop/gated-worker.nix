@@ -5,6 +5,11 @@
 {
   pkgs,
   worker,
+  # How long the worker may take to return its jobs. Without a limit, a server it
+  # can't reach keeps it busy for two minutes, and a hung worker never stops.
+  stopTimeoutSeconds,
+  # Load from the jobs can slow the gate down. No answer counts as no.
+  gateTimeoutSeconds ? 30,
 }:
 pkgs.writeShellApplication {
   name = "garimpo-gated-worker";
@@ -26,13 +31,16 @@ pkgs.writeShellApplication {
     stop() {
       echo "stopping: $1" >&2
       kill -TERM "$pid" 2>/dev/null || true
+      # systemd ends this timer with the service.
+      { sleep ${toString stopTimeoutSeconds}; kill -KILL "$pid"; } 2>/dev/null &
       wait "$pid" || true
       exit 0
     }
     trap 'stop "received a signal"' TERM INT
     while kill -0 "$pid" 2>/dev/null; do
       sleep "$interval"
-      "$gate" || stop "the desktop is in use or short of memory or disk"
+      timeout ${toString gateTimeoutSeconds} "$gate" ||
+        stop "the desktop is in use or short of memory or disk, or the gate hung"
     done
     status=0
     wait "$pid" || status=$?
