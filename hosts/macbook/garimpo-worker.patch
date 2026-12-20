@@ -2,16 +2,16 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 9ce8f46..1e90343 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1035,2 +1035,3 @@ dependencies = [
-  "base64",
+@@ -1058,2 +1058,3 @@ dependencies = [
+  "ed25519-dalek",
 + "hyper-util",
   "project_config",
 diff --git a/worker/Cargo.toml b/worker/Cargo.toml
 index c95deef..78c2875 100644
 --- a/worker/Cargo.toml
 +++ b/worker/Cargo.toml
-@@ -12,2 +12,3 @@ artifacts = { workspace = true }
- base64 = { workspace = true }
+@@ -13,2 +13,3 @@ base64 = { workspace = true }
+ ed25519-dalek = { workspace = true }
 +hyper-util = { workspace = true, features = ["client-legacy"] }
  project_config = { workspace = true }
 diff --git a/worker/src/agent.rs b/worker/src/agent.rs
