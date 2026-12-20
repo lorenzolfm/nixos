@@ -11,8 +11,9 @@
 #
 #   garimpo admin pairing-token create --machine desktop
 #   sudo env SOPS_AGE_KEY_FILE=/var/lib/sops-nix/key.txt EDITOR=nvim \
-#     sops hosts/desktop/secrets.yaml    # add garimpo-worker-token: <token>
+#     nix run nixpkgs#sops -- hosts/desktop/secrets.yaml
 #
+# and add the line `garimpo-worker-token: <token>`.
 # The worker then keeps its own credential in its state directory.
 {
   config,
