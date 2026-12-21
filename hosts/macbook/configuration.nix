@@ -35,6 +35,7 @@
 
   users.users.lorenzo.openssh.authorizedKeys.keys = [
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOKP7Z6l0U3ZQbmfyj6yAD62F16A/gkULyiOlG0fcEEL lorenzo@lorenzo-pc"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpDOjBNL1Xy1VTmKQ5prOuXqEVFBBAQYzmw09D7CUby lorenzo@work-macbook"
   ];
 
   # Only what nixpkgs can't provide yet. mullvad-vpn has no macOS build there,
