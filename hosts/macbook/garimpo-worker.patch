@@ -48,7 +48,7 @@ index 76b0f1c..9fc0779 100644
 diff --git a/worker/src/job.rs b/worker/src/job.rs
 --- a/worker/src/job.rs
 +++ b/worker/src/job.rs
-@@ -6761,6 +6761,28 @@
+@@ -6761,6 +6761,20 @@
      turn: crate::local_work::Turn,
      mode: BuildSlotMode,
  ) -> RunOutcome {
@@ -61,15 +61,7 @@ diff --git a/worker/src/job.rs b/worker/src/job.rs
 +        Ok(child) => child,
 +        Err(error) => {
 +            tracing::error!(%error, "could not prevent idle sleep, releasing job");
-+            if let Some(job) = assignment.job {
-+                release_lease(
-+                    &context.client,
-+                    job.id,
-+                    assignment.lease_id,
-+                    ReleaseLeaseMode::ConsumeAttempt,
-+                )
-+                .await;
-+            }
++            refuse(&context, &assignment).await;
 +            context.shutdown.cancel();
 +            return RunOutcome::Finished;
 +        },
