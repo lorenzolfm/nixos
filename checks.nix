@@ -322,6 +322,8 @@ in
         test "$(grep -c 'tailnet lookup failed' log)" -eq 0
       '';
 
+    sccache-worktree = import ./pkgs/sccache-worktree/test.nix {inherit pkgs gate;};
+
     # Stow linked everything under home/; Home Manager links only what
     # hosts/common/home-links.nix lists.
     home-links = gate "home-links" [] ''

@@ -11,6 +11,7 @@
     ./scb-repo.nix
     ./numes.nix
     ./rgb.nix
+    ./signal.nix
     ./gaming.nix
   ];
 
@@ -259,10 +260,9 @@
       # GL renderer instead.
       GSK_RENDERER = "ngl";
 
-      # Propagate sccache and its size cap to systemd user sessions and
-      # GUI-launched editors/toolchains that do not source /etc/profile.
-      RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
-      SCCACHE_CACHE_SIZE = "20G";
+      # Propagate sccache to systemd user sessions and GUI-launched
+      # editors/toolchains that do not source /etc/profile.
+      RUSTC_WRAPPER = "/run/current-system/sw/bin/sccache";
     };
 
     systemPackages = with pkgs; [
