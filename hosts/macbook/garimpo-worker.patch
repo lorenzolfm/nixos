@@ -46,11 +46,12 @@ index 76b0f1c..9fc0779 100644
 +        .connect_with_connector_lazy(connector);
      let bearer = credential(&options, &channel, probe).await?;
 diff --git a/worker/src/job.rs b/worker/src/job.rs
-index 30042fe..17b873b 100644
 --- a/worker/src/job.rs
 +++ b/worker/src/job.rs
-@@ -4811,2 +4811,18 @@ pub async fn run(
- ) {
+@@ -6761,6 +6761,28 @@
+     turn: crate::local_work::Turn,
+     mode: BuildSlotMode,
+ ) -> RunOutcome {
 +    // Release the idle-sleep assertion on every return, or if the worker dies.
 +    let _awake = match tokio::process::Command::new("/usr/bin/caffeinate")
 +        .args(["-i", "-w", &std::process::id().to_string()])
@@ -61,13 +62,21 @@ index 30042fe..17b873b 100644
 +        Err(error) => {
 +            tracing::error!(%error, "could not prevent idle sleep, releasing job");
 +            if let Some(job) = assignment.job {
-+                release_lease(context, job.id, assignment.lease_id).await;
++                release_lease(
++                    &context.client,
++                    job.id,
++                    assignment.lease_id,
++                    ReleaseLeaseMode::ConsumeAttempt,
++                )
++                .await;
 +            }
 +            context.shutdown.cancel();
-+            return;
++            return RunOutcome::Finished;
 +        },
 +    };
-     run_with_backend(context, assignment, context.client.clone()).await;
+     run_with_backend_in_mode(context, assignment, turn, mode, context.client.clone()).await
+ }
+ 
 diff --git a/worker/src/secrets.rs b/worker/src/secrets.rs
 index f15af17..12ff676 100644
 --- a/worker/src/secrets.rs
