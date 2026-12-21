@@ -10,6 +10,7 @@
     ./scb-repo.nix
     ./numes.nix
     ./rgb.nix
+    ./signal.nix
     ./gaming.nix
   ];
 
