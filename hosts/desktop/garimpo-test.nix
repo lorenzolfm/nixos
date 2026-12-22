@@ -1,32 +1,52 @@
-# Drive the real module, session and swayidle with real key presses. Only the
-# worker is a stand-in, so this needs neither Garimpo nor a pairing token.
+# Drive the real worker, module, session and swayidle with real Nix builds and
+# real key presses. Only the server is a stand-in, the one Garimpo tests with, so
+# this needs no pairing token. Two VMs, so that they can run at the same time.
 {
   pkgs,
   garimpo,
 }: let
   inherit (pkgs) lib;
 
-  # Reports what a job would see, then waits for SIGTERM like the real worker.
-  worker = pkgs.writeShellApplication {
-    name = "garimpo-worker";
-    text = ''
-      trap 'echo released >> events; exit 0' TERM
-      printf '%s\n' "$@" > arguments
-      cat "$CREDENTIALS_DIRECTORY/token" > token
-      env -i HOME="$PWD" PATH="$PATH" NIX_REMOTE=daemon \
-        nix-build --no-out-link ${probe} > built
-      echo leasing >> events
-      while true; do sleep 0.1; done
-    '';
-  };
+  python = pkgs.python3.withPackages (packages: [packages.grpcio packages.protobuf]);
 
-  probe = pkgs.writeText "garimpo-probe.nix" ''
+  protobufs =
+    pkgs.runCommand "garimpo-protobufs" {
+      nativeBuildInputs = [(pkgs.python3.withPackages (packages: [packages.grpcio-tools]))];
+    } ''
+      mkdir "$out"
+      cd ${garimpo}/proto
+      python3 -m grpc_tools.protoc -I . --python_out="$out" garimpo/v1/*.proto
+    '';
+
+  # It listens on loopback only. Here it answers from another network namespace.
+  controlPlane = pkgs.runCommand "fake-control-plane.py" {} ''
+    substitute ${garimpo}/scripts/fake-control-plane.py "$out" \
+      --replace-fail 127.0.0.1:50051 0.0.0.0:50051
+  '';
+
+  jobs = pkgs.writeText "garimpo-jobs.nix" ''
+    {name}:
     derivation {
-      name = "garimpo-probe";
-      system = builtins.currentSystem;
-      builder = "/bin/sh";
-      args = ["-c" "echo $NIX_BUILD_CORES > $out"];
+      inherit name;
+      system = "x86_64-linux";
+      builder = "''${builtins.storePath "${pkgs.coreutils}"}/bin/sleep";
+      args = ["infinity"];
     }
+  '';
+
+  # Takes memory until only this many MiB are available, and keeps it.
+  fillMemory = pkgs.writeText "fill-memory.py" ''
+    import sys, time
+
+    def available_mib():
+        with open("/proc/meminfo") as meminfo:
+            lines = dict(line.split(":") for line in meminfo)
+        return int(lines["MemAvailable"].split()[0]) // 1024
+
+    held = []
+    while available_mib() > int(sys.argv[1]):
+        held.append(bytearray(b"x") * (16 * 1024 * 1024))
+    time.sleep(600)
   '';
 
   # Stands in for UWSM, which starts graphical-session.target the same way.
@@ -36,135 +56,266 @@
     systemctl --user start test-session.target
     exec ${lib.getExe pkgs.xterm}
   '';
-in
-  pkgs.testers.runNixOSTest {
-    name = "desktop-garimpo";
-    requiredFeatures.kvm = false;
 
-    node.specialArgs.garimpo = {
-      inherit (garimpo) nixosModules;
-      packages.x86_64-linux.garimpo-worker = worker;
+  machine = {
+    imports = [./garimpo.nix];
+    options.sops.secrets = lib.mkOption {
+      type = lib.types.attrsOf lib.types.anything;
+      default = {};
     };
 
-    nodes.machine = {
-      imports = [./garimpo.nix];
-      options.sops.secrets = lib.mkOption {
-        type = lib.types.attrsOf lib.types.anything;
-        default = {};
+    config = {
+      virtualisation = {
+        writableStore = true;
+        additionalPaths = [jobs];
+        cores = 3;
+        memorySize = 4096;
+        diskSize = 4096;
+        # Cage does not start on the default graphics card.
+        qemu.options = ["-vga none -device virtio-gpu-pci"];
+      };
+      nix.settings = {
+        experimental-features = ["nix-command"];
+        substituters = lib.mkForce [];
+      };
+      networking.nftables.enable = true;
+      environment.systemPackages = [pkgs.netcat python];
+      environment.etc."pairing-token".text = "test-token";
+
+      # The budgets are the desktop's own. The memory limits fit the VM.
+      services.garimpo-worker = {
+        enable = lib.mkForce true;
+        tokenFile = lib.mkForce "/etc/pairing-token";
+        serverUrl = lib.mkForce "http://100.64.0.2:50051";
+        pressure.memoryAvailableMiB = lib.mkForce {
+          hold = 2048;
+          shed = 1536;
+        };
+        availabilityGate = {
+          minAvailableMemoryGiB = lib.mkForce 1;
+          # Don't wait 10 minutes after each game.
+          hysteresisSeconds = 0;
+        };
+        # The VM's disk is smaller than the space that it keeps free.
+        nixGc.enable = false;
       };
 
-      config = {
-        virtualisation = {
-          writableStore = true;
-          additionalPaths = [probe];
-          memorySize = 2048;
-          # Cage does not start on the default graphics card.
-          qemu.options = ["-vga none -device virtio-gpu-pci"];
-        };
-        nix.settings.substituters = lib.mkForce [];
-        networking.nftables.enable = true;
-        environment.systemPackages = [pkgs.netcat];
-        environment.etc."pairing-token".text = "test-token";
-
-        # The idle rule is off on the desktop; this test covers it when it is on.
-        garimpo.desktop.requireIdle = true;
-        services.garimpo-worker = {
-          enable = lib.mkForce true;
-          tokenFile = lib.mkForce "/etc/pairing-token";
-          availabilityGate.minAvailableMemoryGiB = lib.mkForce 1;
-        };
-
-        users.users.lorenzo = {
-          isNormalUser = true;
-          uid = 1000;
-        };
-        services.cage = {
-          enable = true;
-          user = "lorenzo";
-          program = session;
-        };
-        systemd.user = {
-          targets.test-session = {
-            bindsTo = ["graphical-session.target"];
-            before = ["graphical-session.target"];
+      # The server sits behind an interface with the tailnet's name, because
+      # the worker may not reach it through any other.
+      systemd.services = {
+        tailnet = {
+          path = [pkgs.iproute2];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
           };
-          services.swayidle.serviceConfig.ExecStart =
-            lib.mkForce "${lib.getExe pkgs.swayidle} -w idlehint 20";
+          script = ''
+            ip netns add server
+            ip link add tailscale0 type veth peer name eth0 netns server
+            ip address add 100.64.0.1/30 dev tailscale0
+            ip link set tailscale0 up
+            ip -n server address add 100.64.0.2/30 dev eth0
+            ip -n server link set eth0 up
+          '';
+        };
+        control-plane = {
+          wantedBy = ["multi-user.target"];
+          before = ["garimpo-worker.service"];
+          requires = ["tailnet.service"];
+          after = ["tailnet.service"];
+          environment.PYTHONPATH = protobufs;
+          serviceConfig = {
+            ExecStart = "${python}/bin/python3 ${controlPlane}";
+            NetworkNamespacePath = "/run/netns/server";
+          };
         };
       };
+
+      users.users.lorenzo = {
+        isNormalUser = true;
+        uid = 1000;
+      };
+      services.cage = {
+        enable = true;
+        user = "lorenzo";
+        program = session;
+      };
+      systemd.user = {
+        targets.test-session = {
+          bindsTo = ["graphical-session.target"];
+          before = ["graphical-session.target"];
+        };
+        services.swayidle.serviceConfig.ExecStart =
+          lib.mkForce "${lib.getExe pkgs.swayidle} -w idlehint 20";
+      };
     };
+  };
 
-    testScript = ''
-      state = "/var/lib/garimpo-worker"
-      hint = "loginctl list-sessions --json=short | ${lib.getExe pkgs.jq} -e '.[] | select(.seat == \"seat0\") | .idle"
-      start = "systemctl start garimpo-worker.service"
+  prelude = ''
+    import json
+    import time
 
-      def last_event(event: str) -> str:
-          return f"test \"$(tail -n1 {state}/events)\" = {event}"
+    next_job = 0
 
-      machine.wait_until_succeeds("systemctl --user -M lorenzo@ is-active swayidle.service")
+    def queue(count: int) -> list[int]:
+        global next_job
+        added = []
+        for _ in range(count):
+            next_job += 1
+            drv = machine.succeed(
+                f"nix-instantiate ${jobs} --argstr name job-{next_job}"
+            ).strip()
+            out = machine.succeed(f"nix-store --query --outputs {drv}").strip()
+            spec = json.dumps({"drv": drv, "out": out, "system": "x86_64-linux"})
+            machine.succeed(
+                f"echo '{spec}' > /srv/{next_job}"
+                f" && mv /srv/{next_job} /srv/queue/{next_job}.json"
+            )
+            added.append(next_job)
+        return added
 
-      with subtest("A switch starts swayidle in a session already running"):
-          user = "systemctl --user -M lorenzo@"
-          machine.succeed(f"{user} stop swayidle.service")
-          # What switch-to-configuration does with each active target.
-          machine.succeed(f"{user} start default.target")
-          machine.wait_until_succeeds(f"{user} is-active swayidle.service", timeout=60)
+    def events(kind: str) -> list[dict]:
+        lines = machine.succeed("cat /srv/events.jsonl").splitlines()
+        return [event for event in map(json.loads, lines) if event["event"] == kind]
 
-      with subtest("Nothing runs while the desktop is in use"):
-          machine.send_key("a")
-          machine.wait_until_succeeds(f"{hint} | not'")
-          machine.send_key("a")
-          machine.succeed(start)
-          # The gate is checked in the wrapper, which ends the start without launching the worker.
-          machine.wait_until_fails("systemctl is-active garimpo-worker.service", timeout=30)
-          machine.fail("test -e /var/lib/garimpo-worker/events")
-          machine.fail("garimpo-worker-ctl check")
+    def running() -> list[int]:
+        ended = {event["job"] for kind in ("released", "completed") for event in events(kind)}
+        return [event["job"] for event in events("leased") if event["job"] not in ended]
 
-      with subtest("An idle desktop takes jobs"):
-          machine.wait_until_succeeds(f"{hint}'")
-          machine.succeed(start)
-          machine.wait_until_succeeds(last_event("leasing"))
-          arguments = machine.succeed(f"cat {state}/arguments").splitlines()
-          assert not any(argument.startswith("--gate") for argument in arguments), arguments
-          assert "--hysteresis-secs" not in arguments, arguments
-          for flag, value in [
-              ("--name", "desktop"),
-              ("--label", "desktop"),
-              ("--label", "x86_64-linux"),
-              ("--label", "big"),
-              ("--max-concurrency", "4"),
-          ]:
-              assert (flag, value) in zip(arguments, arguments[1:]), (flag, value, arguments)
-          assert machine.succeed(f"cat {state}/token").strip() == "test-token"
+    def builds() -> int:
+        # Inside the worker's slice, so its memory limit holds for them.
+        daemon = "/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice/garimpo-nix-daemon.service"
+        return int(machine.succeed(f"(cat {daemon}/nix-build-uid-*/cgroup.procs || true) | wc -l"))
 
-      with subtest("Its builds get four cores, other users' builds do not"):
-          assert machine.succeed(f"cat $(cat {state}/built)").strip() == "4"
-          machine.succeed("! grep -qx 'cores = 4' /etc/nix/nix.conf")
+    def budget() -> str:
+        return events("budget")[-1]["applies"]
 
-      with subtest("Using the desktop stops it within a minute and releases its jobs"):
-          machine.send_key("a")
-          machine.wait_until_succeeds(last_event("released"), timeout=60)
-          machine.wait_until_fails("systemctl is-active garimpo-worker.service", timeout=60)
-          machine.fail("systemctl is-failed garimpo-worker.service")
+    def wait_for(what: str, check, timeout: int = 60) -> None:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if check():
+                return
+            time.sleep(1)
+        raise Exception(f"timed out waiting for {what}: " + machine.succeed(
+            "tail -n 20 /srv/events.jsonl; journalctl -u garimpo-worker -n 40 --no-pager"
+        ))
 
-      with subtest("It resumes by itself once the desktop is idle"):
-          machine.wait_until_succeeds(last_event("leasing"), timeout=600)
+    fill = "systemd-run --unit=fill ${python}/bin/python3 ${fillMemory}"
+  '';
 
-      with subtest("A game stops it even without input"):
-          machine.execute("bash -c 'sleep 600; true' reaper SteamLaunch AppId=1 >&2 &")
-          machine.wait_until_succeeds(last_event("released"), timeout=60)
+  boot = name: script:
+    pkgs.testers.runNixOSTest {
+      inherit name;
+      requiredFeatures.kvm = false;
+      node.specialArgs = {inherit garimpo;};
+      nodes = {inherit machine;};
+      testScript = prelude + script;
+    };
+in {
+  desktop-garimpo = boot "desktop-garimpo" ''
+    user = "systemctl --user -M lorenzo@"
+    machine.wait_until_succeeds(f"{user} is-active swayidle.service")
+    machine.wait_for_unit("garimpo-worker.service")
 
-      with subtest("It only reaches Garimpo over the tailnet"):
-          connect = "nc -z -w 5 10.0.2.2 50051"
-          machine.fail(f"su -s /bin/sh garimpo-worker -c '{connect}'")
-          rules = machine.succeed("nft list table inet garimpo-worker")
-          assert "packets 0 " not in rules, rules
+    with subtest("A switch starts swayidle in a session already running"):
+        machine.succeed(f"{user} stop swayidle.service")
+        # What switch-to-configuration does with each active target.
+        machine.succeed(f"{user} start default.target")
+        machine.wait_until_succeeds(f"{user} is-active swayidle.service", timeout=60)
 
-      with subtest("Nobody logged in at the screen counts as idle"):
-          machine.succeed("pkill -f '[A]ppId=1'")
-          machine.systemctl("stop cage-tty1.service")
-          machine.wait_until_fails(f"{hint} != null'")
-          machine.wait_until_succeeds("garimpo-worker-ctl check")
-    '';
-  }
+    with subtest("A desktop in use takes two jobs"):
+        machine.send_key("a")
+        first = queue(8)
+        wait_for("two jobs", lambda: running() == first[:2])
+        machine.send_key("a")
+        time.sleep(10)
+        assert running() == first[:2], running()
+        assert budget() == "present", budget()
+
+    with subtest("An idle desktop takes six"):
+        wait_for("six jobs", lambda: running() == first[:6], 180)
+        wait_for("six builds", lambda: builds() >= 6)
+        assert budget() == "away", budget()
+
+    with subtest("Low memory sheds one job, not all"):
+        machine.succeed(f"{fill} 1250")
+        wait_for("a shed job", lambda: events("released"))
+        machine.succeed("systemctl stop fill.service")
+        time.sleep(20)
+        released = events("released")
+        assert [event["job"] for event in released] == [first[5]], released
+        assert released[0]["shed"] and "memory available" in released[0]["reason"], released
+        assert running() == first[:5], running()
+
+    with subtest("Using the desktop gives back what doesn't fit, and only that"):
+        machine.send_key("a")
+        wait_for("two jobs", lambda: running() == first[:2], 30)
+        assert budget() == "present", budget()
+        assert all(event["shed"] for event in events("released")), events("released")
+
+    with subtest("Lorenzo pauses and resumes it without sudo"):
+        machine.succeed("su lorenzo -c 'garimpo-worker-ctl pause'")
+        wait_for("no jobs", lambda: running() == [] and builds() == 0, 30)
+        machine.succeed("su lorenzo -c 'garimpo-worker-ctl resume'")
+        wait_for("the last two jobs", lambda: running() == first[6:], 120)
+
+    with subtest("Nobody logged in at the screen counts as away"):
+        machine.send_key("a")
+        wait_for("the present budget", lambda: budget() == "present", 30)
+        machine.succeed(f"{user} stop swayidle.service")
+        machine.systemctl("stop cage-tty1.service")
+        wait_for("the away budget", lambda: budget() == "away", 120)
+  '';
+
+  desktop-garimpo-stops = boot "desktop-garimpo-stops" ''
+    def stops_everything(what: str, start: str, stop: str) -> None:
+        with subtest(f"{what} stops every job within seconds"):
+            jobs = queue(2)
+            # After pressure, the worker waits a minute before it takes jobs.
+            wait_for(f"two jobs before {what}", lambda: running() == jobs, 120)
+            started = time.monotonic()
+            machine.succeed(start)
+            wait_for(f"no jobs during {what}", lambda: running() == [])
+            took = time.monotonic() - started
+            print(f"{what} stopped every job in {took:.0f} s")
+            assert took <= 20, took
+            # The job that went last was stopped, not shed.
+            assert not events("released")[-1]["shed"], events("released")[-2:]
+            machine.fail("garimpo-worker-ctl check")
+            machine.succeed(stop)
+
+    machine.wait_for_unit("garimpo-worker.service")
+
+    game = "systemd-run --unit=game"
+    stop_game = "systemctl stop game.service"
+    # Two commands, so that bash stays and keeps its arguments.
+    sleep = "'${pkgs.coreutils}/bin/sleep 600; true'"
+    bash = "${lib.getExe pkgs.bash}"
+    machine.succeed("cp ${lib.getExe pkgs.bash} /tmp/obs")
+
+    stops_everything(
+        "a Steam game", f"{game} {bash} -c {sleep} reaper SteamLaunch AppId=1", stop_game
+    )
+    stops_everything("PCSX2", f"{game} {bash} -c {sleep} pcsx2-qt", stop_game)
+    stops_everything("DuckStation", f"{game} {bash} -c {sleep} duckstation-qt", stop_game)
+    stops_everything("OBS", f"{game} /tmp/obs -c {sleep}", stop_game)
+    stops_everything(
+        "a backup",
+        "systemd-run --unit=borgmatic ${pkgs.coreutils}/bin/sleep 600",
+        "systemctl stop borgmatic.service",
+    )
+    stops_everything("very low memory", f"{fill} 700", "systemctl stop fill.service")
+    stops_everything(
+        "a very full disk",
+        "size=$(df --output=size -B1 / | tail -n1); used=$(df --output=used -B1 / | tail -n1);"
+        " fallocate -l $((size * 92 / 100 - used)) /filler",
+        "rm /filler",
+    )
+
+    with subtest("It only reaches Garimpo over the tailnet"):
+        connect = "nc -z -w 5 10.0.2.2 50051"
+        machine.fail(f"su -s /bin/sh garimpo-worker -c '{connect}'")
+        rules = machine.succeed("nft list table inet garimpo-worker")
+        assert "packets 0 " not in rules, rules
+  '';
+}
