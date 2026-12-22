@@ -66,6 +66,8 @@ in
         environment.systemPackages = [pkgs.netcat];
         environment.etc."pairing-token".text = "test-token";
 
+        # The idle rule is off on the desktop; this test covers it when it is on.
+        garimpo.desktop.requireIdle = true;
         services.garimpo-worker = {
           enable = lib.mkForce true;
           tokenFile = lib.mkForce "/etc/pairing-token";

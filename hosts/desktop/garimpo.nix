@@ -1,6 +1,9 @@
-# Garimpo's second x86_64-linux CI worker. It takes jobs while nobody uses the
-# desktop: no keyboard or mouse input for 10 minutes, or nobody logged in at the
-# screen. Input stops the worker within seconds, and its jobs return to the queue.
+# Garimpo's second x86_64-linux CI worker. It takes jobs also while the desktop
+# is in use (Lorenzo, 2026-12-22), and stops for games, recordings, backups,
+# low memory and a full disk. With `garimpo.desktop.requireIdle` it takes jobs
+# only after 10 minutes without keyboard or mouse input, or with nobody logged
+# in at the screen; input then stops it within seconds and its jobs return to
+# the queue.
 #
 # `sudo garimpo-worker-ctl pause` keeps it stopped until `resume` or a reboot,
 # `garimpo-worker-ctl check` says whether it may run now, and
@@ -52,82 +55,90 @@
 in {
   imports = [garimpo.nixosModules.garimpo-worker];
 
-  sops.secrets = lib.mkIf hasToken {garimpo-worker-token = {};};
+  options.garimpo.desktop.requireIdle = lib.mkOption {
+    type = lib.types.bool;
+    default = false;
+    description = "Take jobs only while nobody uses the desktop (10 minutes without input).";
+  };
 
-  # The worker module turns on use-cgroups without the experimental feature it
-  # needs, and nix-daemon then refuses to start (lorenzolfm/garimpo#558).
-  nix.settings.use-cgroups = lib.mkIf cfg.enable (lib.mkForce false);
+  config = {
+    sops.secrets = lib.mkIf hasToken {garimpo-worker-token = {};};
 
-  services.garimpo-worker = {
-    enable = hasToken;
-    tokenFile = config.sops.secrets.garimpo-worker-token.path or null;
-    preset = "workstation";
-    serverUrl = "http://garimpo-grpc.tail174781.ts.net:50051";
-    name = "desktop";
-    labels = ["desktop" "x86_64-linux" "big"];
+    # The worker module turns on use-cgroups without the experimental feature it
+    # needs, and nix-daemon then refuses to start (lorenzolfm/garimpo#558).
+    nix.settings.use-cgroups = lib.mkIf cfg.enable (lib.mkForce false);
 
-    # Half of the 9950X's 32 threads: four jobs with four cores each. The limits
-    # below hold for what jobs run outside Nix, all jobs together.
-    maxConcurrency = 4;
-    resources = {
-      cpuQuota = "1600%";
-      memoryHigh = "24G";
-      memoryMax = "32G";
-    };
+    services.garimpo-worker = {
+      enable = hasToken;
+      tokenFile = config.sops.secrets.garimpo-worker-token.path or null;
+      preset = "workstation";
+      serverUrl = "http://garimpo-grpc.tail174781.ts.net:50051";
+      name = "desktop";
+      labels = ["desktop" "x86_64-linux" "big"];
 
-    # GPU use says nothing here: the compositor alone can pass the module's 15%
-    # limit, and the terminal counts as a client.
-    availabilityGate = {
-      command = screenIdle;
-      minAvailableMemoryGiB = 16;
-      conflictUnits = ["borgmatic.service"];
-      # Wheels and gamepads are not input to the compositor.
-      vetoProcesses = {
-        exact = ["obs"];
-        pattern = ["SteamLaunch AppId=" "pcsx2" "duckstation"];
+      # Half of the 9950X's 32 threads: four jobs with four cores each. The limits
+      # below hold for what jobs run outside Nix, all jobs together.
+      maxConcurrency = 4;
+      resources = {
+        cpuQuota = "1600%";
+        memoryHigh = "24G";
+        memoryMax = "32G";
+      };
+
+      # GPU use says nothing here: the compositor alone can pass the module's 15%
+      # limit, and the terminal counts as a client.
+      availabilityGate = {
+        command = lib.mkIf config.garimpo.desktop.requireIdle screenIdle;
+        minAvailableMemoryGiB = 16;
+        conflictUnits = ["borgmatic.service"];
+        # Wheels and gamepads are not input to the compositor.
+        vetoProcesses = {
+          exact = ["obs"];
+          pattern = ["SteamLaunch AppId=" "pcsx2" "duckstation"];
+        };
+      };
+
+      package = import ./gated-worker.nix {
+        inherit pkgs;
+        stopTimeoutSeconds = cfg.timeoutStopSec;
+        worker = garimpo.packages.${pkgs.stdenv.hostPlatform.system}.garimpo-worker;
       };
     };
 
-    package = import ./gated-worker.nix {
-      inherit pkgs;
-      stopTimeoutSeconds = cfg.timeoutStopSec;
-      worker = garimpo.packages.${pkgs.stdenv.hostPlatform.system}.garimpo-worker;
+    systemd.services.garimpo-worker = lib.mkIf cfg.enable {
+      serviceConfig.BindReadOnlyPaths = ["${nixConf}:/etc/nix/nix.conf"];
     };
-  };
 
-  systemd.services.garimpo-worker = lib.mkIf cfg.enable {
-    serviceConfig.BindReadOnlyPaths = ["${nixConf}:/etc/nix/nix.conf"];
-  };
-
-  # Hyprland doesn't tell logind when it is idle. swayidle does, and takes it
-  # back on the first input, when it starts and when it stops. GNOME sets the
-  # hint itself.
-  #
-  # A switch doesn't start new units of graphical-session.target, which refuses
-  # manual starts. default.target brings swayidle into a session already running.
-  systemd.user.services.swayidle = lib.mkIf cfg.enable {
-    description = "Tell logind when the Hyprland session is idle";
-    partOf = ["graphical-session.target"];
-    after = ["graphical-session.target"];
-    wantedBy = ["graphical-session.target" "default.target"];
-    unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=Hyprland";
-    serviceConfig = {
-      ExecStart = "${lib.getExe pkgs.swayidle} -w idlehint ${toString idleSeconds}";
-      Restart = "always";
-      RestartSec = 1;
+    # Hyprland doesn't tell logind when it is idle. swayidle does, and takes it
+    # back on the first input, when it starts and when it stops. GNOME sets the
+    # hint itself.
+    #
+    # A switch doesn't start new units of graphical-session.target, which refuses
+    # manual starts. default.target brings swayidle into a session already running.
+    systemd.user.services.swayidle = lib.mkIf (cfg.enable && config.garimpo.desktop.requireIdle) {
+      description = "Tell logind when the Hyprland session is idle";
+      partOf = ["graphical-session.target"];
+      after = ["graphical-session.target"];
+      wantedBy = ["graphical-session.target" "default.target"];
+      unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=Hyprland";
+      serviceConfig = {
+        ExecStart = "${lib.getExe pkgs.swayidle} -w idlehint ${toString idleSeconds}";
+        Restart = "always";
+        RestartSec = 1;
+      };
     };
-  };
 
-  # gRPC to Garimpo is plain text, and whoever answers it can run commands as
-  # the worker. Never let it leave through anything but the tailnet.
-  users.users.${cfg.user} = lib.mkIf cfg.enable {uid = 390;};
-  networking.nftables.tables.garimpo-worker = lib.mkIf cfg.enable {
-    family = "inet";
-    content = ''
-      chain output {
-        type filter hook output priority filter; policy accept;
-        meta skuid ${toString config.users.users.${cfg.user}.uid} tcp dport 50051 oifname != "tailscale0" counter reject with tcp reset
-      }
-    '';
+    # gRPC to Garimpo is plain text, and whoever answers it can run commands as
+    # the worker. Never let it leave through anything but the tailnet.
+    users.users.${cfg.user} = lib.mkIf cfg.enable {uid = 390;};
+    networking.nftables.tables.garimpo-worker = lib.mkIf cfg.enable {
+      family = "inet";
+      content = ''
+        chain output {
+          type filter hook output priority filter; policy accept;
+          meta skuid ${toString config.users.users.${cfg.user}.uid} tcp dport 50051 oifname != "tailscale0" counter reject with tcp reset
+        }
+      '';
+    };
   };
 }
