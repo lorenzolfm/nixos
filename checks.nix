@@ -521,12 +521,13 @@ in
         stopTimeoutSeconds = 1;
         gateTimeoutSeconds = 1;
       };
-      closed = pkgs.writeShellScript "closed-gate" "exit 1";
-      hung = pkgs.writeShellScript "hung-gate" "sleep infinity";
+      # Each gate opens once, so the wrapper starts the worker, then closes or hangs.
+      closed = pkgs.writeShellScript "closed-gate" "test ! -e opened && touch opened";
+      hung = pkgs.writeShellScript "hung-gate" "test -e opened && sleep infinity; touch opened";
     in
       gate "desktop-garimpo-stop" [pkgs.coreutils] ''
         for gate_command in ${closed} ${hung}; do
-          rm -f started
+          rm -f started opened
           timeout 20 ${lib.getExe wrapper} \
             --gate-cmd "$gate_command" --gate-interval-secs 1 --hysteresis-secs 600
           test -e started
