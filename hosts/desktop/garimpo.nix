@@ -83,6 +83,15 @@ in {
         hold = 80;
         shed = 85;
       };
+      # Host I/O pressure is not a disk signal here: Ghostty and Vicinae wait in
+      # io_uring, which the kernel counts as I/O stall, so it reads about 90%
+      # with idle disks and held every job back (2026-12-22). Keep only a
+      # saturated disk as a stop; limits must stay under 100% with hold < shed.
+      # lorenzolfm/garimpo#571 measures I/O pressure where CI runs instead.
+      ioStallPercent = {
+        hold = 99;
+        shed = 100;
+      };
     };
 
     # What stops every job. GPU use says nothing here: the compositor alone can
