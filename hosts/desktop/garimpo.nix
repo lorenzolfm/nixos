@@ -5,8 +5,8 @@
 # stop every job within seconds.
 #
 # `garimpo-worker-ctl pause [2h]`, `resume` and `status` need no sudo for
-# lorenzo, `garimpo-worker-ctl check` says whether something stops it now, and
-# `journalctl -u garimpo-worker` shows what it did.
+# lorenzo, and a reboot ends a pause. `garimpo-worker-ctl check` says whether
+# something stops it now, and `journalctl -u garimpo-worker` shows what it did.
 #
 # It stays off until secrets.yaml has a pairing token. Tokens work once and last
 # at most 24 hours, so switch the host within that time:
@@ -48,6 +48,11 @@ in {
 
     # For the 9950X's 32 threads and 60 GB. Builds yield the CPU to everything
     # else, so the cores matter less than the memory, which they can't yield.
+    #
+    # Garimpo counts the size it expects of each job, so these are not hard
+    # limits: a job that builds many derivations runs them side by side, each
+    # with the job's cores. In either budget only `pressure` and the slice's
+    # MemoryMax, 40 GiB, bound the memory.
     ownerBudgets = {
       # Leaves 8 threads and about 28 GB for what runs with nobody there, such
       # as agents.
@@ -57,7 +62,7 @@ in {
         maxJobs = 6;
       };
       # A quarter of the threads and a fifth of the memory: two jobs of the
-      # usual size, with 48 GB left for a browser, editors and local builds.
+      # expected size, with 48 GB left for a browser, editors and local builds.
       present = {
         cores = 8;
         memoryMiB = 12 * 1024;

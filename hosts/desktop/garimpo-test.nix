@@ -34,6 +34,15 @@
     }
   '';
 
+  hostBuild = pkgs.writeText "host-build.nix" ''
+    derivation {
+      name = "host-build";
+      system = "x86_64-linux";
+      builder = "''${builtins.storePath "${pkgs.coreutils}"}/bin/touch";
+      args = [(builtins.placeholder "out")];
+    }
+  '';
+
   # Takes memory until only this many MiB are available, and keeps it.
   fillMemory = pkgs.writeText "fill-memory.py" ''
     import sys, time
@@ -67,7 +76,7 @@
     config = {
       virtualisation = {
         writableStore = true;
-        additionalPaths = [jobs];
+        additionalPaths = [jobs hostBuild];
         cores = 3;
         memorySize = 4096;
         diskSize = 4096;
@@ -216,6 +225,11 @@ in {
     user = "systemctl --user -M lorenzo@"
     machine.wait_until_succeeds(f"{user} is-active swayidle.service")
     machine.wait_for_unit("garimpo-worker.service")
+
+    # The worker module turns on cgroups for the host's daemon too, which once
+    # kept it from starting (lorenzolfm/garimpo#558).
+    with subtest("The host's own Nix daemon still builds"):
+        machine.succeed("su lorenzo -c 'nix-build --no-out-link ${hostBuild}'")
 
     with subtest("A switch starts swayidle in a session already running"):
         machine.succeed(f"{user} stop swayidle.service")
