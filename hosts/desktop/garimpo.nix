@@ -54,6 +54,10 @@ in {
 
   sops.secrets = lib.mkIf hasToken {garimpo-worker-token = {};};
 
+  # The worker module turns on use-cgroups without the experimental feature it
+  # needs, and nix-daemon then refuses to start (lorenzolfm/garimpo#558).
+  nix.settings.use-cgroups = lib.mkIf cfg.enable (lib.mkForce false);
+
   services.garimpo-worker = {
     enable = hasToken;
     tokenFile = config.sops.secrets.garimpo-worker-token.path or null;

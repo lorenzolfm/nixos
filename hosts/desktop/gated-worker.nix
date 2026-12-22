@@ -1,5 +1,5 @@
 # The pinned module passes gate flags the worker doesn't accept yet. Check the
-# gate here while the worker runs. On SIGTERM the worker takes no new jobs and
+# gate here before the worker starts and while it runs. On SIGTERM the worker takes no new jobs and
 # returns the running ones to the queue. The module's timer starts it again once
 # the gate passes.
 {
@@ -25,6 +25,14 @@ pkgs.writeShellApplication {
       esac
     done
     : "''${gate:?}" "''${interval:?}"
+
+    # Since the garimpo pin of 2026-12-21 the module checks the gate before a
+    # start only on a schedule, so check it here too: a closed gate ends the
+    # start cleanly, and the module's timer tries again.
+    if ! timeout ${toString gateTimeoutSeconds} "$gate"; then
+      echo "not starting: the desktop is in use or short of memory or disk" >&2
+      exit 0
+    fi
 
     ${pkgs.lib.getExe worker} "''${args[@]}" &
     pid=$!

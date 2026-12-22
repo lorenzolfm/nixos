@@ -114,7 +114,9 @@ in
           machine.wait_until_succeeds(f"{hint} | not'")
           machine.send_key("a")
           machine.succeed(start)
-          machine.fail("systemctl is-active garimpo-worker.service")
+          # The gate is checked in the wrapper, which ends the start without launching the worker.
+          machine.wait_until_fails("systemctl is-active garimpo-worker.service", timeout=30)
+          machine.fail("test -e /var/lib/garimpo-worker/events")
           machine.fail("garimpo-worker-ctl check")
 
       with subtest("An idle desktop takes jobs"):
