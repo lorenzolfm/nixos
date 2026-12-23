@@ -237,13 +237,13 @@ in {
         machine.succeed(f"{user} start default.target")
         machine.wait_until_succeeds(f"{user} is-active swayidle.service", timeout=60)
 
-    with subtest("A desktop in use takes two jobs"):
+    with subtest("A desktop in use takes four jobs"):
         machine.send_key("a")
         first = queue(8)
-        wait_for("two jobs", lambda: running() == first[:2])
+        wait_for("four jobs", lambda: running() == first[:4])
         machine.send_key("a")
         time.sleep(10)
-        assert running() == first[:2], running()
+        assert running() == first[:4], running()
         assert budget() == "present", budget()
 
     with subtest("An idle desktop takes six"):
@@ -263,7 +263,7 @@ in {
 
     with subtest("Using the desktop gives back what doesn't fit, and only that"):
         machine.send_key("a")
-        wait_for("two jobs", lambda: running() == first[:2], 30)
+        wait_for("four jobs", lambda: running() == first[:4], 30)
         assert budget() == "present", budget()
         assert all(event["shed"] for event in events("released")), events("released")
 
