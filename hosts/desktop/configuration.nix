@@ -12,6 +12,7 @@
     ./numes.nix
     ./rgb.nix
     ./signal.nix
+    ./stitch.nix
     ./gaming.nix
   ];
 
