@@ -70,6 +70,17 @@ in {
       };
     };
 
+    # Nightly mutation runs (lorenzolfm/garimpo#533), too big for homelab-2. A run
+    # counts against `ownerBudgets`, and starts only from a schedule or slot on
+    # the capacity unit `desktop`. ghcr.io serves both images without a login.
+    batch = {
+      enable = true;
+      images = [
+        "ghcr.io/lorenzolfm/garimpo-mutants:main"
+        "ghcr.io/lorenzolfm/elo-mutants:main"
+      ];
+    };
+
     # earlyoom may kill from about 3 GiB available, so give jobs back well before
     # that. Garimpo's own limits, 4 and 2 GiB, would come too late.
     pressure = {
