@@ -61,12 +61,14 @@ in {
         memoryMiB = 32 * 1024;
         maxJobs = 6;
       };
-      # A quarter of the threads and a fifth of the memory: two jobs of the
-      # expected size, with 48 GB left for a browser, editors and local builds.
+      # Half the threads and two fifths of the memory: four jobs of the
+      # expected size, with about 36 GB left for a browser, editors and local
+      # builds. Raised from 8 cores, 12 GiB and 2 jobs on 2026-12-23 so CI keeps
+      # up while Lorenzo works at the desk.
       present = {
-        cores = 8;
-        memoryMiB = 12 * 1024;
-        maxJobs = 2;
+        cores = 16;
+        memoryMiB = 24 * 1024;
+        maxJobs = 4;
       };
     };
 
