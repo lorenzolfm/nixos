@@ -1,32 +1,32 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 9ce8f46..1e90343 100644
+index e12e8ae..0a7075d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1058,2 +1058,3 @@ dependencies = [
+@@ -1085,2 +1085,3 @@ dependencies = [
   "ed25519-dalek",
 + "hyper-util",
-  "project_config",
+  "json_logging",
 diff --git a/worker/Cargo.toml b/worker/Cargo.toml
-index c95deef..78c2875 100644
+index fef6b8c..a57792e 100644
 --- a/worker/Cargo.toml
 +++ b/worker/Cargo.toml
-@@ -13,2 +13,3 @@ base64 = { workspace = true }
+@@ -14,2 +14,3 @@ base64 = { workspace = true }
  ed25519-dalek = { workspace = true }
 +hyper-util = { workspace = true, features = ["client-legacy"] }
- project_config = { workspace = true }
+ json_logging = { workspace = true }
 diff --git a/worker/src/agent.rs b/worker/src/agent.rs
-index 76b0f1c..9fc0779 100644
+index 7a46b06..98aef8c 100644
 --- a/worker/src/agent.rs
 +++ b/worker/src/agent.rs
-@@ -54,2 +54,3 @@ pub enum Error {
+@@ -69,2 +69,3 @@ pub enum Error {
      WriteCredential(std::path::PathBuf, std::io::Error),
 +    Tailnet,
      Endpoint(tonic::transport::Error),
-@@ -88,2 +89,3 @@ impl std::fmt::Display for Error {
+@@ -104,2 +105,3 @@ impl std::fmt::Display for Error {
              },
 +            Self::Tailnet => f.write_str("missing Tailscale interface or local address"),
              Self::Endpoint(error) => write!(f, "invalid --server: {error}"),
-@@ -861,2 +863,10 @@ pub async fn serve_with_runtime(
+@@ -1361,2 +1363,10 @@ pub async fn serve_with_runtime(
          crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
 +    // Bind every connection, including reconnects, to the tunnel and its local IP.
 +    let interface = std::env::var("GARIMPO_TS_INTERFACE").map_err(|_| Error::Tailnet)?;
@@ -37,7 +37,7 @@ index 76b0f1c..9fc0779 100644
 +    connector.set_keepalive(Some(KEEPALIVE));
 +    connector.set_nodelay(true);
      let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
-@@ -864,6 +874,5 @@ pub async fn serve_with_runtime(
+@@ -1364,6 +1374,5 @@ pub async fn serve_with_runtime(
          .connect_timeout(CONNECT_TIMEOUT)
 -        .tcp_keepalive(Some(KEEPALIVE))
          .http2_keep_alive_interval(KEEPALIVE)
@@ -46,9 +46,10 @@ index 76b0f1c..9fc0779 100644
 +        .connect_with_connector_lazy(connector);
      let bearer = credential(&options, &channel, probe).await?;
 diff --git a/worker/src/job.rs b/worker/src/job.rs
+index f7da9c8..5032ee2 100644
 --- a/worker/src/job.rs
 +++ b/worker/src/job.rs
-@@ -6761,6 +6761,20 @@
+@@ -7249,6 +7249,20 @@ pub async fn run(
      turn: crate::local_work::Turn,
      mode: BuildSlotMode,
  ) -> RunOutcome {
@@ -70,10 +71,10 @@ diff --git a/worker/src/job.rs b/worker/src/job.rs
  }
  
 diff --git a/worker/src/secrets.rs b/worker/src/secrets.rs
-index f15af17..12ff676 100644
+index c024297..ad4c468 100644
 --- a/worker/src/secrets.rs
 +++ b/worker/src/secrets.rs
-@@ -819,5 +819,17 @@ impl ScrubbedEnv {
+@@ -821,5 +821,17 @@ impl ScrubbedEnv {
          if include_nix_vars {
 -            if let Some(config) = &runtime.nix_config {
 -                vars.insert("NIX_CONFIG".to_owned(), config.clone());
@@ -94,11 +95,11 @@ index f15af17..12ff676 100644
 +            };
 +            vars.insert("NIX_CONFIG".to_owned(), config);
              if let Some(nix_remote) = &runtime.nix_remote {
-@@ -1228,2 +1240,3 @@ mod tests {
+@@ -1237,2 +1249,3 @@ mod tests {
          );
 +        assert_eq!(with_nix.vars()["NIX_CONFIG"], env!("GARIMPO_NIX_LIMITS"));
          let without_nix = crate::secrets::ScrubbedEnv::build(
-@@ -1237,2 +1250,25 @@ mod tests {
+@@ -1246,2 +1259,25 @@ mod tests {
          assert!(!without_nix.vars().contains_key("XDG_CACHE_HOME"));
 +        assert!(!without_nix.vars().contains_key("NIX_CONFIG"));
 +        let leased = crate::secrets::WorkerRuntimeEnv {
