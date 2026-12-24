@@ -6,10 +6,13 @@
 }: let
   settingsFormat = pkgs.formats.yaml {};
 
-  # A name, not the ingress VIP: the homelab is moving from ingress-nginx
-  # (10.0.1.2) to Envoy Gateway (10.0.1.10, later back to .2), and Pi-hole's
-  # lab.local follows whichever proxy is live (lorenzolfm/homelab#416).
+  # The name is only borg's identity for the repository: a new URL makes borg
+  # refuse a "relocated" repository. ssh dials the address instead, because
+  # avahi's mdns4_minimal answers for .local before DNS does, so lab.local
+  # rarely resolves. That failed every backup from 2026-12-02 on.
+  # 10.0.1.2 is Envoy's LAN address (infra/network in lorenzolfm/homelab).
   homelab2Host = "lab.local";
+  homelab2Address = "10.0.1.2";
   homelab2Port = 2222;
   hotRepoPathHomelab2 = "/data/repo/hot";
 
@@ -34,9 +37,61 @@
   ];
 
   passphraseCommand = "cat ${config.sops.secrets."borg-passphrase".path}";
-  sshCommandFor = destination: "ssh -o StrictHostKeyChecking=accept-new -i ${
-    config.sops.secrets."borg-ssh-key-${destination}".path
-  }";
+
+  # borg splits BORG_RSH with Python's shlex.split (POSIX mode), so every token
+  # joined with spaces must be non-empty and free of whitespace, quotes, and
+  # backslashes to round-trip 1-to-1 as a single ssh argument.
+  isShlexToken = value:
+    builtins.isString value && builtins.match "[^[:space:]\"'\\\\]+" value != null;
+
+  # OpenSSH records port-22 hosts bare and non-22 hosts as [host]:port in
+  # known_hosts. Deriving HostKeyAlias from (host, port) keeps it in sync with
+  # the repository URL and avoids [host]:22 mismatches on the default port.
+  knownHostKeyFor = host: port:
+    assert lib.assertMsg (isShlexToken host) "backup: host must be a single non-empty token";
+    assert lib.assertMsg (!lib.hasInfix "[" host) "backup: host must not contain '['";
+    assert lib.assertMsg (!lib.hasInfix "]" host) "backup: host must not contain ']'";
+    assert lib.assertMsg (builtins.isInt port) "backup: port must be an integer";
+    assert lib.assertMsg (port >= 1 && port <= 65535) "backup: port must be in 1..65535";
+      if port == 22
+      then host
+      else "[${host}]:${toString port}";
+
+  sshCommandFor = {
+    destination,
+    host,
+    port,
+    address ? null,
+  }:
+    assert lib.assertMsg (isShlexToken destination) "backup: destination must be a single non-empty token";
+    assert lib.assertMsg (address == null || builtins.isString address) "backup: address must be null or a string";
+    assert lib.assertMsg (address == null || address != "") "backup: address must be null when omitted, not empty";
+    assert lib.assertMsg (address == null || builtins.match "[A-Za-z0-9._:-]+" address != null) "backup: address contains invalid characters";
+    assert lib.assertMsg (address == null || !lib.hasPrefix "-" address) "backup: address must not start with '-'";
+    assert lib.assertMsg (address == null || address != host) "backup: address must differ from host";
+    let
+      # Always pair HostName with HostKeyAlias so ssh keeps verifying the
+      # existing host key for (host, port) instead of TOFU-accepting a new
+      # key under the dialed address.
+      args =
+        [
+          "ssh"
+          "-o"
+          "StrictHostKeyChecking=accept-new"
+        ]
+        ++ lib.optionals (address != null) [
+          "-o"
+          "HostName=${address}"
+          "-o"
+          "HostKeyAlias=${knownHostKeyFor host port}"
+        ]
+        ++ [
+          "-i"
+          config.sops.secrets."borg-ssh-key-${destination}".path
+        ];
+    in
+      assert lib.assertMsg (builtins.all isShlexToken args) "backup: ssh_command contains a token that shlex.split would split";
+        lib.concatStringsSep " " args;
 
   uptimeKumaHookFor = destination: {
     uptime_kuma.push_url = config.sops.placeholder."uptime-kuma-push-${destination}";
@@ -46,6 +101,7 @@
     sourceDirectories,
     repoPath,
     host,
+    address ? null,
     port ? 22,
     destination,
     retention ? {
@@ -68,14 +124,19 @@
   }:
     {
       source_directories = sourceDirectories;
-      repositories = [
-        {
-          path = "ssh://borg@${host}:${toString port}${repoPath}";
-          label = "${baseNameOf repoPath}-${destination}";
-        }
-      ];
+      repositories =
+        assert lib.assertMsg (isShlexToken host) "backup: host must be a single non-empty token";
+        assert lib.assertMsg (builtins.isInt port) "backup: port must be an integer";
+        assert lib.assertMsg (port >= 1 && port <= 65535) "backup: port must be in 1..65535"; [
+          {
+            path = "ssh://borg@${host}:${toString port}${repoPath}";
+            label = "${baseNameOf repoPath}-${destination}";
+          }
+        ];
       encryption_passcommand = passphraseCommand;
-      ssh_command = sshCommandFor destination;
+      ssh_command = sshCommandFor {
+        inherit destination host port address;
+      };
       inherit compression checks;
     }
     // retention
@@ -136,6 +197,7 @@ in {
         sourceDirectories = hotSourceDirectories;
         repoPath = hotRepoPathHomelab2;
         host = homelab2Host;
+        address = homelab2Address;
         port = homelab2Port;
         destination = "homelab2";
       };
