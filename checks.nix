@@ -324,6 +324,8 @@ in
 
     sccache-worktree = import ./pkgs/sccache-worktree/test.nix {inherit pkgs gate;};
 
+    strip-ai-attribution = import ./pkgs/strip-ai-attribution/test.nix {inherit pkgs gate;};
+
     # Stow linked everything under home/; Home Manager links only what
     # hosts/common/home-links.nix lists.
     home-links = gate "home-links" [] ''
