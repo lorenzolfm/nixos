@@ -32,8 +32,8 @@ options:
   --result-age-days DAYS        Minimum age in days for Nix result/result-* symlinks (default: 7)
   --target-age-hours HOURS      Minimum idle time in hours for --force runs when disk is healthy (default: 24, or 2 above 90% usage)
   --nix-gc-age-days DAYS        Delete Nix profile generations older than N days (default: 14)
-  --tmp-age-hours HOURS         Minimum idle time in hours for /tmp/nix-* dirs on Linux (default: 24)
-  --mutants-tmp-age-hours HOURS Minimum idle time in hours for /tmp/*mutants* dirs on Linux when healthy (default: 3)
+  --tmp-age-hours HOURS         Minimum idle time in hours for /tmp/nix-* dirs (default: 24)
+  --mutants-tmp-age-hours HOURS Minimum idle time in hours for /tmp/*mutants* dirs when healthy (default: 3)
   --lock-file PATH              Override advisory lockfile path (default: host lockfile)
   --dry-run                     Report what would be cleaned without deleting anything
   --force                       Run cleanup regardless of current free space

@@ -26,6 +26,14 @@
     /usr/bin/pmset -b sleep 60
   '';
 
+  # This Mac runs CI and lune flows on a 460 GiB disk, and has lost 38 GiB of
+  # free space in 70 minutes. So clean well before the shared 15% (69 GiB), and
+  # keep a floor for when everything left to clean is in use.
+  diskCleanup = {
+    targetFreeGib = 100;
+    emergencyFreeGib = 40;
+  };
+
   programs.ssh.extraConfig = ''
     Host nixos
       HostName nixos.tail174781.ts.net

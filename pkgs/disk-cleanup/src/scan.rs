@@ -1822,6 +1822,14 @@ pub fn scan_stale_nix_tmp_dirs(
         }
     }
 
+    if result.dirs_skipped_recent_count > 0 {
+        log(&format!(
+            "skipped {} {} dir(s) (modified within idle window)",
+            result.dirs_skipped_recent_count,
+            tmp_dir.display()
+        ));
+    }
+
     result.stale_dirs.sort_by(|left, right| {
         right
             .pressure_priority_score(now_ns)
@@ -1867,11 +1875,8 @@ fn inspect_and_collect_tmp_dir(
             }
         }
         TreeFreshness::Recent => {
+            // Counted, not logged one by one: a Mac can hold thousands of recent dev shell dirs.
             result.dirs_skipped_recent_count += 1;
-            log(&format!(
-                "skipped {} (modified within idle window)",
-                entry_path.display()
-            ));
         }
         TreeFreshness::Unreadable(err) => {
             result.dirs_skipped_unreadable_count += 1;

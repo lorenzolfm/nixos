@@ -378,7 +378,7 @@ fn run_cleanup_orchestrator(
         CleanupStrategy::AgeBased { .. } => false,
     };
 
-    // Phase 2a (Linux only): clean stale /tmp/nix-* and /tmp/*mutants* dirs before GC.
+    // Phase 2a: clean stale /tmp/nix-* and /tmp/*mutants* dirs before GC.
     let owner_filter_uid = if privilege.is_root() {
         None
     } else {
@@ -389,7 +389,7 @@ fn run_cleanup_orchestrator(
     } else {
         0
     };
-    let tmp_stats = if cfg!(target_os = "linux") && !pressure_met_after_phase1 {
+    let tmp_stats = if !pressure_met_after_phase1 {
         clean_nix_tmp_dirs(
             &args.tmp_dir,
             &before.path,

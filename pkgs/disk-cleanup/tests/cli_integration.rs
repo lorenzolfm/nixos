@@ -151,6 +151,17 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
     symlink("/nix/store/aaaa-old-app", &result_link).expect("symlink result");
     set_mtime_secs(&result_link, now - 10 * 86_400);
 
+    // Stale and recent dev shell dirs, under a tmp dir reached through a symlink, as
+    // macOS's /tmp is.
+    let stale_shell = fake_tmp.join("nix-shell.stale");
+    let recent_shell = fake_tmp.join("nix-shell.recent");
+    fs::create_dir_all(&stale_shell).expect("mkdir stale_shell");
+    fs::create_dir_all(&recent_shell).expect("mkdir recent_shell");
+    set_mtime_secs(&stale_shell, old_mtime);
+    set_mtime_secs(&recent_shell, now - 3600);
+    let tmp_link = fx.path.join("tmp-link");
+    symlink(&fake_tmp, &tmp_link).expect("symlink tmp-link");
+
     // Fake nix-env (no-op so real user profiles are never touched),
     // fake nix-collect-garbage reporting 42 paths & 2.0 GiB freed,
     // and fake platform notifiers returning non-zero with diagnostic stderr
@@ -176,7 +187,7 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
             "--projects-dir",
             projects.to_str().expect("utf-8"),
             "--tmp-dir",
-            fake_tmp.to_str().expect("utf-8"),
+            tmp_link.to_str().expect("utf-8"),
             "--shm-dir",
             fake_tmp.to_str().expect("utf-8"),
             "--lock-file",
@@ -197,6 +208,16 @@ fn cli_force_cleanup_and_notification_warning_end_to_end() {
     assert!(
         fs::symlink_metadata(&result_link).is_err(),
         "stale result symlink should be deleted"
+    );
+    assert!(
+        !stale_shell.exists(),
+        "stale nix-shell dir should be deleted; stderr:\n{stderr}"
+    );
+    assert!(recent_shell.exists(), "recent nix-shell dir must be kept");
+    assert!(
+        stderr.contains("dir(s) (modified within idle window)")
+            && !stderr.contains("nix-shell.recent"),
+        "recent tmp dirs must be logged as one count:\n{stderr}"
     );
     assert!(stderr.contains("Nix GC (2.0 GiB)"), "stderr:\n{stderr}");
     if cfg!(target_os = "linux") {
