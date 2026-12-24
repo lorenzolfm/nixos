@@ -1,4 +1,8 @@
-{pkgs, ...}: {
+{
+  lib,
+  pkgs,
+  ...
+}: {
   imports = [
     ../common/configuration.nix
     ../common/colab-llm.nix
@@ -326,6 +330,10 @@
         };
         commit = {
           gpgSign = true;
+        };
+        hook.strip-ai-attribution = {
+          event = ["prepare-commit-msg" "commit-msg"];
+          command = lib.getExe (pkgs.callPackage ../../pkgs/strip-ai-attribution {});
         };
       };
     };

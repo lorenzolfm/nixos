@@ -2,6 +2,7 @@
 # that host's configuration.nix, together with its networking names.
 {
   config,
+  lib,
   pkgs,
   ...
 }: {
@@ -96,6 +97,11 @@
 
       [commit]
       gpgSign = true
+
+      [hook "strip-ai-attribution"]
+      event = prepare-commit-msg
+      event = commit-msg
+      command = ${lib.getExe (pkgs.callPackage ../../pkgs/strip-ai-attribution {})}
 
       # The git wrapper's GIT_CONFIG_SYSTEM replaces the store gitconfig that
       # set this.
