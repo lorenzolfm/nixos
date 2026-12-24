@@ -114,7 +114,9 @@ pub const NIX_GC_TIMEOUT_SECONDS: u64 = 3000;
 pub const NOTIFY_TIMEOUT_SECONDS: u64 = 15;
 pub const GIT_COMMAND_TIMEOUT_SECONDS: u64 = 10;
 pub const LUNE_COMMAND_TIMEOUT_SECONDS: u64 = 10;
-pub const LSOF_TIMEOUT_SECONDS: u64 = 15;
+/// `lsof` lists every open file on the Mac. That normally takes 0.3 s, but has passed 15 s in
+/// real cleanups, and each timeout leaves a candidate in place just when space is short.
+pub const LSOF_TIMEOUT_SECONDS: u64 = 60;
 pub const LUNE_FLOWS_MAX: usize = 4096;
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 pub const TARGET_FREE_GIB_MAX: u64 = 1_048_576; // 1 PiB
@@ -171,6 +173,7 @@ const _: () = assert!(TARGET_FREE_GIB_MAX.checked_mul(BYTES_PER_GIB).is_some());
 const _: () = assert!(PROC_PIDS_MAX > 0);
 const _: () = assert!(PROC_FDS_PER_PID_MAX > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS > 0);
+const _: () = assert!(LSOF_TIMEOUT_SECONDS < USER_PHASE_TIMEOUT_SECONDS);
 const _: () = assert!(LSOF_STREAM_LINES_MAX > 0);
 const _: () = assert!(AGE_DAYS_MAX > 0);
 const _: () = assert!(AGE_HOURS_MAX == AGE_DAYS_MAX * 24);

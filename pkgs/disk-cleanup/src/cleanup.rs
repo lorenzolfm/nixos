@@ -1463,7 +1463,7 @@ fn recheck_candidate_eligibility(
 }
 
 /// Remove stale `/tmp/nix-*`, `/tmp/cargo-mutants-*`, and `/tmp/*-mutants-target`
-/// directories (Linux only).
+/// directories.
 ///
 /// `prior_simulated_freed_bytes` carries Phase 1's projected dry-run savings into
 /// Phase 2a's pressure target simulation (`0` in `Apply` mode).
