@@ -88,7 +88,9 @@ pkgs.writeShellApplication {
     misses=0 max_misses=5
     while kill -0 "$pid" 2>/dev/null; do
       sleep "$interval"
-      if ! "$gate"; then
+      # Stopping kills the running job, so past the disk limit to start, go on up
+      # to the higher one to stop.
+      if ! GARIMPO_GATE_MODE=running "$gate"; then
         log_gate "stopping"
         stop "availability gate closed"
       fi

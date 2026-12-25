@@ -237,6 +237,12 @@ in
       available = pkgs.writeShellScript "available" ''
         [[ -f available ]] || exit 1
         [[ -f started ]] || exit 0
+        # Past the limit to start, but not yet at the one to stop.
+        if [[ -f nearly-full ]]; then
+          echo >> nearly-full
+          [[ "''${GARIMPO_GATE_MODE:-lease}" == running ]] && (( $(wc -l < nearly-full) < 5 ))
+          exit
+        fi
         # Stay open long enough to see a brief outage end.
         if [[ -f flaky ]]; then (( $(wc -l < flaky) < 8 )); exit; fi
         [[ -f lose-network || -f move ]]
@@ -309,6 +315,13 @@ in
         test "$(grep -c 'tailnet lookup failed' log)" -eq 4
         grep -q 'stopping: availability gate closed' log
         rm started stopped flaky log
+        # The limit to start a worker doesn't stop one; the higher one does.
+        touch nearly-full
+        launch
+        test -e stopped
+        test "$(wc -l < nearly-full)" -eq 5
+        grep -q 'stopping: availability gate closed' log
+        rm started stopped nearly-full log
         touch lose-network
         launch
         test -e stopped
