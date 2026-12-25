@@ -2060,7 +2060,7 @@ pub fn idle_pids(processes: &[ProcessRow]) -> HashSet<u32> {
 
 /// Return whether any other process currently has its `cwd`, `exe`, or an open
 /// file descriptor pointing to `dir` or any path beneath it.
-pub fn is_dir_busy(dir: &NonRootAbsPath) -> io::Result<bool> {
+pub fn is_dir_occupied(dir: &NonRootAbsPath) -> io::Result<bool> {
     Ok(dir_occupancy(dir)? != Occupancy::Empty)
 }
 
@@ -2072,7 +2072,7 @@ pub fn dir_occupancy(dir: &NonRootAbsPath) -> io::Result<Occupancy> {
 
 /// Return indices into `dirs` that are currently referenced by another process
 /// (`cwd`, `exe`, or open `fd`).
-pub fn find_busy_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
+pub fn find_occupied_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
     let occupancies = inspect_occupancies(dirs)?;
     Ok(occupancies
         .into_iter()
@@ -2259,7 +2259,9 @@ fn read_process_row(pid: u32, pid_path: &Path) -> Option<ProcessRow> {
 
 #[cfg(target_os = "macos")]
 fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
-    use crate::constants::{LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS, PS_STREAM_LINES_MAX};
+    use crate::constants::{
+        LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS, PS_STREAM_LINES_MAX, PS_TIMEOUT_SECONDS,
+    };
 
     assert!(!targets.is_empty(), "targets must be non-empty");
     assert!(targets.len() <= CANDIDATES_MAX);
@@ -2305,7 +2307,7 @@ fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
     stream_lines(
         "/bin/ps",
         &["-axww", "-o", "pid=,ppid=,args="],
-        LSOF_TIMEOUT_SECONDS,
+        PS_TIMEOUT_SECONDS,
         PS_STREAM_LINES_MAX,
         |line| processes.extend(parse_ps_row(line)),
     )?;
@@ -2406,15 +2408,15 @@ fn strip_deleted_suffix(raw: &OsStr) -> &Path {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], busy: &mut HashSet<usize>) {
-    assert!(busy.len() <= targets.len());
+fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], matched: &mut HashSet<usize>) {
+    assert!(matched.len() <= targets.len());
     for (index, dir) in targets.iter().enumerate() {
-        if busy.contains(&index) {
+        if matched.contains(&index) {
             continue;
         }
         if candidate == dir.as_path() || candidate.starts_with(dir.as_path()) {
-            busy.insert(index);
+            matched.insert(index);
         }
     }
-    assert!(busy.len() <= targets.len());
+    assert!(matched.len() <= targets.len());
 }

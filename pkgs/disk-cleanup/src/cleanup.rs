@@ -1357,17 +1357,13 @@ fn recheck_candidate_eligibility(
     let flows = lune::query_flows();
     let canon_scope = fs::canonicalize(scope_dir.as_path()).ok();
     let canon_candidate = fs::canonicalize(candidate_path.as_path()).ok();
-    let flow = flows.protection_for(
+    let clear_reason = match flows.protection_for(
         scope_dir,
         canon_scope.as_deref(),
         Some(candidate_path),
         canon_candidate.as_deref(),
-    );
-    match flow {
-        LuneProtection::NoDaemon
-        | LuneProtection::NoFlow
-        | LuneProtection::MergedFlow
-        | LuneProtection::StoppedFlow => {}
+    ) {
+        LuneProtection::Clear(clear_reason) => clear_reason,
         LuneProtection::ActiveFlow(badge) => {
             stats.targets_skipped_active_count += 1;
             log(&format!(
@@ -1384,9 +1380,10 @@ fn recheck_candidate_eligibility(
             ));
             return None;
         }
-    }
+    };
     if occupancy == Occupancy::Idle
-        && let Some(why) = idle_session_protection(flow, candidate_path, kind, cutoffs.now_ns())
+        && let Some(why) =
+            idle_session_protection(clear_reason, candidate_path, kind, cutoffs.now_ns())
     {
         stats.targets_skipped_active_count += 1;
         log(&format!(
@@ -1661,7 +1658,7 @@ pub fn remove_stale_tmp_dirs(
                     continue;
                 }
             }
-            TmpDirKind::Mutants => match sys::is_dir_busy(entry_path) {
+            TmpDirKind::Mutants => match sys::is_dir_occupied(entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;
@@ -1744,7 +1741,7 @@ pub fn remove_stale_tmp_dirs(
         }
 
         if candidate.kind == TmpDirKind::Mutants {
-            match sys::is_dir_busy(entry_path) {
+            match sys::is_dir_occupied(entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;

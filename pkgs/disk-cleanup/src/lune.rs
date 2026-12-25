@@ -98,28 +98,25 @@ impl FlowState {
 
 /// Protection verdict for a candidate path against `LuneFlows`.
 ///
-/// Separate variants force every caller to handle probe failures exhaustively instead of
-/// treating them as "no active flow", and tell a missing `luned` from a worktree without a flow.
+/// Separating `Clear`, `ActiveFlow`, and `ProbeUnavailable` forces every caller
+/// to handle probe failures exhaustively instead of treating them as "no active flow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuneProtection<'a> {
-    /// There is no `luned` to ask.
-    NoDaemon,
-    /// `luned` answered, and lists no flow there.
-    NoFlow,
-    MergedFlow,
-    StoppedFlow,
+    /// No flow is running there, as far as `lune` can tell.
+    Clear(ClearReason),
     ActiveFlow(&'a str),
     ProbeUnavailable(&'a str),
 }
 
-impl LuneProtection<'_> {
-    /// Whether no flow is running there, as far as `lune` can tell.
-    pub const fn is_clear(self) -> bool {
-        match self {
-            Self::NoDaemon | Self::NoFlow | Self::MergedFlow | Self::StoppedFlow => true,
-            Self::ActiveFlow(_) | Self::ProbeUnavailable(_) => false,
-        }
-    }
+/// Why no flow is running in a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearReason {
+    /// There is no `luned` to ask.
+    NoDaemon,
+    /// `luned` answered, and lists no flow there.
+    NoFlow,
+    Merged,
+    Stopped,
 }
 
 /// Outcome of probing `lune flow list`.
@@ -145,7 +142,7 @@ impl LuneFlows {
         canon_candidate: Option<&Path>,
     ) -> LuneProtection<'_> {
         let flows = match self {
-            Self::NoDaemon => return LuneProtection::NoDaemon,
+            Self::NoDaemon => return LuneProtection::Clear(ClearReason::NoDaemon),
             Self::ProbeFailed(err) => return LuneProtection::ProbeUnavailable(err.as_str()),
             Self::Listed(flows) => flows,
         };
@@ -163,9 +160,9 @@ impl LuneFlows {
             .map(|(_, state)| state)
             .max();
         match state {
-            None => LuneProtection::NoFlow,
-            Some(FlowState::Merged) => LuneProtection::MergedFlow,
-            Some(FlowState::Stopped) => LuneProtection::StoppedFlow,
+            None => LuneProtection::Clear(ClearReason::NoFlow),
+            Some(FlowState::Merged) => LuneProtection::Clear(ClearReason::Merged),
+            Some(FlowState::Stopped) => LuneProtection::Clear(ClearReason::Stopped),
             Some(FlowState::Running(badge)) => LuneProtection::ActiveFlow(badge.as_str()),
         }
     }

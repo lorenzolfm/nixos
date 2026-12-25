@@ -20,7 +20,7 @@ use crate::constants::{
     WATCH_PATHS_MAX,
 };
 use crate::git::{self, GitWorktree, RepoBranchState};
-use crate::lune::{self, LuneFlows, LuneProtection};
+use crate::lune::{self, ClearReason, LuneFlows, LuneProtection};
 use crate::process;
 use crate::sys::{self, CargoTargetLocks, FilesystemStat, Occupancy};
 use crate::types::{
@@ -237,14 +237,14 @@ enum ArtifactProtection {
 /// flow merged, or when it has no flow and the artifact has been untouched for an hour.
 /// A flow that stopped before merging may resume, and without `luned` there is no telling.
 pub fn idle_session_protection(
-    flow: LuneProtection<'_>,
+    clear_reason: ClearReason,
     artifact: &NonRootAbsPath,
     kind: BuildArtifactKind,
     now_ns: TimestampNs,
 ) -> Option<&'static str> {
-    match flow {
-        LuneProtection::MergedFlow => None,
-        LuneProtection::NoFlow => {
+    match clear_reason {
+        ClearReason::Merged => None,
+        ClearReason::NoFlow => {
             let cutoff = MtimeCutoff::AtMost(AgeDurationNs::IDLE_SESSION.cutoff_before(now_ns));
             match latest_artifact_mtime_ns(
                 artifact,
@@ -259,10 +259,7 @@ pub fn idle_session_protection(
                 }
             }
         }
-        LuneProtection::StoppedFlow
-        | LuneProtection::NoDaemon
-        | LuneProtection::ActiveFlow(_)
-        | LuneProtection::ProbeUnavailable(_) => Some("open lune view or shell"),
+        ClearReason::Stopped | ClearReason::NoDaemon => Some("open lune view or shell"),
     }
 }
 
@@ -279,35 +276,36 @@ fn artifact_protection(
 
     let canon_scope = fs::canonicalize(pending.scope_dir.as_path()).ok();
     let canon_candidate = fs::canonicalize(pending.path.as_path()).ok();
-    let flow = flows.protection_for(
+    let clear_reason = match flows.protection_for(
         &pending.scope_dir,
         canon_scope.as_deref(),
         Some(&pending.path),
         canon_candidate.as_deref(),
-    );
-    match flow {
-        LuneProtection::NoDaemon
-        | LuneProtection::NoFlow
-        | LuneProtection::MergedFlow
-        | LuneProtection::StoppedFlow => {}
+    ) {
+        LuneProtection::Clear(clear_reason) => clear_reason,
         LuneProtection::ActiveFlow(badge) => {
             return ArtifactProtection::Active(format!("running lune flow: {badge}"));
         }
         LuneProtection::ProbeUnavailable(_) => {
             return ArtifactProtection::Active("lune flow list unavailable".to_string());
         }
-    }
+    };
 
-    match occupied.get(&pending.scope_dir) {
-        None | Some(Occupancy::Empty) => {}
-        Some(Occupancy::Busy) => {
+    let occupancy = occupied
+        .get(&pending.scope_dir)
+        .expect("every pending scope was inspected");
+    match occupancy {
+        Occupancy::Empty => {}
+        Occupancy::Busy => {
             return ArtifactProtection::Active(format!(
                 "open editor/shell or active process in {}",
                 pending.scope_dir.display()
             ));
         }
-        Some(Occupancy::Idle) => {
-            if let Some(why) = idle_session_protection(flow, &pending.path, pending.kind, now_ns) {
+        Occupancy::Idle => {
+            if let Some(why) =
+                idle_session_protection(clear_reason, &pending.path, pending.kind, now_ns)
+            {
                 return ArtifactProtection::Active(format!(
                     "{why} in {}",
                     pending.scope_dir.display()
@@ -1667,19 +1665,24 @@ fn find_merged_clean_worktrees(
     let mut candidate_wts: Vec<NonRootAbsPath> = Vec::new();
     let mut seen_wts: HashSet<NonRootAbsPath> = HashSet::new();
     for artifact in pending_artifacts {
-        if let Some(wt_path) = &artifact.worktree
-            && occupied.get(wt_path) != Some(&Occupancy::Busy)
-            && seen_wts.insert(wt_path.clone())
-        {
+        let Some(wt_path) = &artifact.worktree else {
+            continue;
+        };
+        let occupancy = occupied
+            .get(wt_path)
+            .expect("every pending worktree was inspected");
+        if *occupancy != Occupancy::Busy && seen_wts.insert(wt_path.clone()) {
             let canon_wt = fs::canonicalize(wt_path.as_path()).ok();
             let canon_artifact = fs::canonicalize(artifact.path.as_path()).ok();
-            let flow = flows.protection_for(
-                wt_path,
-                canon_wt.as_deref(),
-                Some(&artifact.path),
-                canon_artifact.as_deref(),
-            );
-            if flow.is_clear() {
+            if matches!(
+                flows.protection_for(
+                    wt_path,
+                    canon_wt.as_deref(),
+                    Some(&artifact.path),
+                    canon_artifact.as_deref(),
+                ),
+                LuneProtection::Clear(_)
+            ) {
                 candidate_wts.push(wt_path.clone());
             }
         }
@@ -1720,7 +1723,7 @@ fn find_merged_clean_worktrees(
 /// Pure discovery of stale `/tmp/nix-*`, `/tmp/cargo-mutants-*`, and
 /// `/tmp/*-mutants-target` directories using single-pass inspection.
 ///
-/// When `pressure_mode` is true, non-busy `/tmp/*mutants*` directories are eligible
+/// When `pressure_mode` is true, unoccupied `/tmp/*mutants*` directories are eligible
 /// regardless of age (sorted largest least-recently-used first), while `/tmp/nix-*`
 /// directories still require both a dead PID and age beyond `tmp_age`.
 pub fn scan_stale_nix_tmp_dirs(
@@ -1832,10 +1835,10 @@ pub fn scan_stale_nix_tmp_dirs(
     }
 
     if !mutants_candidates.is_empty() {
-        match sys::find_busy_directories(&mutants_candidates) {
-            Ok(busy_indices) => {
+        match sys::find_occupied_directories(&mutants_candidates) {
+            Ok(occupied_indices) => {
                 for (index, entry_path) in mutants_candidates.into_iter().enumerate() {
-                    if busy_indices.contains(&index) {
+                    if occupied_indices.contains(&index) {
                         result.dirs_skipped_active_count += 1;
                         log(&format!(
                             "skipped {} (open files or active process inside mutants dir)",

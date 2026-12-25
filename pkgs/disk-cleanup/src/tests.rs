@@ -2557,7 +2557,7 @@ fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
     let mut observed_busy = false;
     let open_mutants_path = NonRootAbsPath::from_absolute(&open_mutants).expect("valid path");
     for _ in 0..50 {
-        if sys::is_dir_busy(&open_mutants_path).unwrap_or(false) {
+        if sys::is_dir_occupied(&open_mutants_path).unwrap_or(false) {
             observed_busy = true;
             break;
         }
@@ -3171,7 +3171,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
     let wt_open_shell_path = NonRootAbsPath::from_absolute(&wt_open_shell).expect("valid path");
     let mut shell_observed = false;
     for _ in 0..50 {
-        if sys::is_dir_busy(&wt_open_shell_path).unwrap_or(false) {
+        if sys::is_dir_occupied(&wt_open_shell_path).unwrap_or(false) {
             shell_observed = true;
             break;
         }

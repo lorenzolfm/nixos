@@ -259,7 +259,7 @@ fn judge(
             )));
         };
         // `dev test` compiles between making the database and connecting to it.
-        match sys::is_dir_busy(&worktree) {
+        match sys::is_dir_occupied(&worktree) {
             Ok(false) => {}
             Ok(true) => {
                 return Ok(Verdict::Keep(format!(
