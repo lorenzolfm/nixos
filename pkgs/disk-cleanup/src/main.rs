@@ -5,6 +5,7 @@
 //! reclaims the largest least-recently-used build outputs first, whatever their
 //! age, then stops once the target is met — never touching worktrees with a
 //! running `lune` flow, an open editor/shell, or an active Cargo build lock.
+//! `lune` views and idle shells left open after the work is done don't count.
 //!
 //! On Linux, every run first removes the test databases that finished worktrees left in
 //! `/dev/shm`, however much disk space is free.

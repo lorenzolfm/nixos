@@ -22,13 +22,13 @@ use crate::process::{
 };
 use crate::scan::{
     BuildArtifactKind, CleanupReason, DiskUsage, ProjectScanConfig, ProjectScanResult,
-    TmpCandidate, TmpDirKind, TreeFreshness, compute_target_free_bytes, inspect_open_tmp_tree,
-    is_cargo_target_dir, is_free_space_target_met, is_frontend_cache_dir, is_target_tombstone,
-    latest_artifact_mtime_ns, parse_nix_tmp_pid, probe_cargo_target_locks, scan_projects,
-    scan_stale_nix_tmp_dirs, stat_filesystem, user_nix_profiles,
+    TmpCandidate, TmpDirKind, TreeFreshness, compute_target_free_bytes, idle_session_protection,
+    inspect_open_tmp_tree, is_cargo_target_dir, is_free_space_target_met, is_frontend_cache_dir,
+    is_target_tombstone, latest_artifact_mtime_ns, parse_nix_tmp_pid, probe_cargo_target_locks,
+    scan_projects, scan_stale_nix_tmp_dirs, stat_filesystem, user_nix_profiles,
 };
 use crate::sys::{
-    self, CargoTargetLocks, ExecutionPrivilege, NonRootPasswdEntry, OpenedRmtreeDir,
+    self, CargoTargetLocks, ExecutionPrivilege, NonRootPasswdEntry, Occupancy, OpenedRmtreeDir,
     UnlinkStaleLinkOutcome,
 };
 use crate::testdb;
@@ -1332,9 +1332,9 @@ fn recheck_candidate_eligibility(
     }
 
     // Always re-verify active processes (open editor/shell) right before deletion.
-    match sys::is_dir_busy(scope_dir) {
-        Ok(false) => {}
-        Ok(true) => {
+    let occupancy = match sys::dir_occupancy(scope_dir) {
+        Ok(occupancy @ (Occupancy::Empty | Occupancy::Idle)) => occupancy,
+        Ok(Occupancy::Busy) => {
             stats.targets_skipped_active_count += 1;
             log(&format!(
                 "skipped {label} (open editor/shell or active process entered {} during scan): {}",
@@ -1351,19 +1351,19 @@ fn recheck_candidate_eligibility(
             ));
             return None;
         }
-    }
+    };
 
     // Re-verify active `lune` flows right before deletion to close the scan-to-delete window.
-    let active_flows = lune::query_active_flows();
+    let flows = lune::query_flows();
     let canon_scope = fs::canonicalize(scope_dir.as_path()).ok();
     let canon_candidate = fs::canonicalize(candidate_path.as_path()).ok();
-    match active_flows.protection_for(
+    let clear_reason = match flows.protection_for(
         scope_dir,
         canon_scope.as_deref(),
         Some(candidate_path),
         canon_candidate.as_deref(),
     ) {
-        LuneProtection::Clear => {}
+        LuneProtection::Clear(clear_reason) => clear_reason,
         LuneProtection::ActiveFlow(badge) => {
             stats.targets_skipped_active_count += 1;
             log(&format!(
@@ -1380,6 +1380,18 @@ fn recheck_candidate_eligibility(
             ));
             return None;
         }
+    };
+    if occupancy == Occupancy::Idle
+        && let Some(why) =
+            idle_session_protection(clear_reason, candidate_path, kind, cutoffs.now_ns())
+    {
+        stats.targets_skipped_active_count += 1;
+        log(&format!(
+            "skipped {label} ({why} in {} during re-check): {}",
+            scope_dir.display(),
+            candidate_path.display()
+        ));
+        return None;
     }
 
     match reason {
@@ -1646,7 +1658,7 @@ pub fn remove_stale_tmp_dirs(
                     continue;
                 }
             }
-            TmpDirKind::Mutants => match sys::is_dir_busy(entry_path) {
+            TmpDirKind::Mutants => match sys::is_dir_occupied(entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;
@@ -1729,7 +1741,7 @@ pub fn remove_stale_tmp_dirs(
         }
 
         if candidate.kind == TmpDirKind::Mutants {
-            match sys::is_dir_busy(entry_path) {
+            match sys::is_dir_occupied(entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;

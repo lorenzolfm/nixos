@@ -1,4 +1,4 @@
-//! Read-only inspection of running `lune` worktree flows via `lune flow list`.
+//! Read-only inspection of `lune` worktree flows via `lune flow list`.
 //!
 //! Protects any worktree that has an active `lune` flow (for example `1/3 implement`,
 //! `2/3 review`, `3/3 rebase`, `3/3 CI`, `3/3 in line`) from cleanup, even when no
@@ -30,6 +30,9 @@ const LUNE_STREAM_LINES_MAX: NonZeroU64 =
     NonZeroU64::new(65_536).expect("LUNE_STREAM_LINES_MAX > 0");
 const LUNE_NO_DAEMON_EXIT_CODE: NonZeroI32 = NonZeroI32::new(5).expect("5 != 0");
 
+/// Badge of a flow whose pull request landed, so nothing will build in its worktree again.
+const MERGED_FLOW_BADGE: &str = "merged";
+
 /// Closed set of terminal and paused badges emitted by `lune flow list` whose
 /// worktrees have no actively executing flow step.
 ///
@@ -38,7 +41,7 @@ const LUNE_NO_DAEMON_EXIT_CODE: NonZeroI32 = NonZeroI32::new(5).expect("5 != 0")
 /// future running badge) is treated as active (fail-closed).
 const INACTIVE_FLOW_BADGES: &[&str] = &[
     // FlowDone
-    "merged",
+    MERGED_FLOW_BADGE,
     "ready",
     "reviewed",
     "fixed",
@@ -70,30 +73,65 @@ const INACTIVE_FLOW_BADGES: &[&str] = &[
     "network failed",
 ];
 
-/// Protection verdict for a candidate path against `ActiveLuneFlows`.
+/// What a listed flow is doing, from least to most protective.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FlowState {
+    /// Its pull request landed.
+    Merged,
+    /// Paused, failed or otherwise finished without landing.
+    Stopped,
+    /// A step is running or waiting, with its badge (e.g. `"1/3 implement"`).
+    Running(String),
+}
+
+impl FlowState {
+    fn of_badge(badge: &str) -> Self {
+        if is_flow_badge_running(badge) {
+            Self::Running(badge.to_string())
+        } else if badge.trim() == MERGED_FLOW_BADGE {
+            Self::Merged
+        } else {
+            Self::Stopped
+        }
+    }
+}
+
+/// Protection verdict for a candidate path against `LuneFlows`.
 ///
 /// Separating `Clear`, `ActiveFlow`, and `ProbeUnavailable` forces every caller
 /// to handle probe failures exhaustively instead of treating them as "no active flow".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuneProtection<'a> {
-    Clear,
+    /// No flow is running there, as far as `lune` can tell.
+    Clear(ClearReason),
     ActiveFlow(&'a str),
     ProbeUnavailable(&'a str),
 }
 
-/// Outcome of probing `lune flow list` for currently running flows.
+/// Why no flow is running in a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearReason {
+    /// There is no `luned` to ask.
+    NoDaemon,
+    /// `luned` answered, and lists no flow there.
+    NoFlow,
+    Merged,
+    Stopped,
+}
+
+/// Outcome of probing `lune flow list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ActiveLuneFlows {
+pub enum LuneFlows {
     /// `lune` is not installed on `PATH` or no `luned` daemon is running (exit 5).
     NoDaemon,
-    /// Successfully queried `luned`; maps active worktree paths (both raw and
-    /// canonicalized when distinct) to their running badge (e.g. `"1/3 implement"`).
-    Active(HashMap<PathBuf, String>),
+    /// Successfully queried `luned`; maps the worktree path of each flow (both raw and
+    /// canonicalized when distinct) to its state.
+    Listed(HashMap<PathBuf, FlowState>),
     /// `lune flow list` failed unexpectedly, timed out, or returned malformed output.
     ProbeFailed(String),
 }
 
-impl ActiveLuneFlows {
+impl LuneFlows {
     /// Evaluate whether `scope_dir` or `candidate_path` (or their canonicalized paths)
     /// is protected by an active `lune` flow, or whether the probe itself failed.
     pub fn protection_for(
@@ -103,43 +141,56 @@ impl ActiveLuneFlows {
         candidate_path: Option<&NonRootAbsPath>,
         canon_candidate: Option<&Path>,
     ) -> LuneProtection<'_> {
-        match self {
-            Self::NoDaemon => LuneProtection::Clear,
-            Self::ProbeFailed(err) => LuneProtection::ProbeUnavailable(err.as_str()),
-            Self::Active(active_map) => {
-                assert!(active_map.len() <= LUNE_FLOWS_MAX);
-                let paths: [Option<&Path>; 4] = [
-                    Some(scope_dir.as_path()),
-                    canon_scope,
-                    candidate_path.map(NonRootAbsPath::as_path),
-                    canon_candidate,
-                ];
-                for (flow_root, badge) in active_map {
-                    let root = flow_root.as_path();
-                    for maybe_path in paths {
-                        if let Some(path) = maybe_path
-                            && (path == root || path.starts_with(root))
-                        {
-                            return LuneProtection::ActiveFlow(badge.as_str());
-                        }
-                    }
-                }
-                LuneProtection::Clear
-            }
+        let flows = match self {
+            Self::NoDaemon => return LuneProtection::Clear(ClearReason::NoDaemon),
+            Self::ProbeFailed(err) => return LuneProtection::ProbeUnavailable(err.as_str()),
+            Self::Listed(flows) => flows,
+        };
+        assert!(flows.len() <= LUNE_FLOWS_MAX);
+        let paths: [Option<&Path>; 4] = [
+            Some(scope_dir.as_path()),
+            canon_scope,
+            candidate_path.map(NonRootAbsPath::as_path),
+            canon_candidate,
+        ];
+        // Worktrees can nest, so several flows can hold one path: the most protective decides.
+        let state = flows
+            .iter()
+            .filter(|(root, _)| paths.iter().flatten().any(|path| path.starts_with(root)))
+            .map(|(_, state)| state)
+            .max();
+        match state {
+            None => LuneProtection::Clear(ClearReason::NoFlow),
+            Some(FlowState::Merged) => LuneProtection::Clear(ClearReason::Merged),
+            Some(FlowState::Stopped) => LuneProtection::Clear(ClearReason::Stopped),
+            Some(FlowState::Running(badge)) => LuneProtection::ActiveFlow(badge.as_str()),
         }
+    }
+
+    /// Worktree paths of the flows that are running.
+    pub fn running_roots(&self) -> impl Iterator<Item = &Path> {
+        let flows = match self {
+            Self::Listed(flows) => Some(flows),
+            Self::NoDaemon | Self::ProbeFailed(_) => None,
+        };
+        flows
+            .into_iter()
+            .flatten()
+            .filter(|(_, state)| matches!(state, FlowState::Running(_)))
+            .map(|(root, _)| root.as_path())
     }
 }
 
-/// Probe `lune flow list` for worktrees with actively running flows.
-pub fn query_active_flows() -> ActiveLuneFlows {
+/// Probe `lune flow list` for the worktrees that have flows.
+pub fn query_flows() -> LuneFlows {
     let Some(lune_bin) = process::find_executable_in_path("lune") else {
-        return ActiveLuneFlows::NoDaemon;
+        return LuneFlows::NoDaemon;
     };
-    query_active_flows_with_bin(&lune_bin)
+    query_flows_with_bin(&lune_bin)
 }
 
-/// Probe a specific `lune` executable for active worktree flows.
-pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
+/// Probe a specific `lune` executable for worktree flows.
+pub fn query_flows_with_bin(lune_bin: &Path) -> LuneFlows {
     assert!(lune_bin.is_absolute(), "lune_bin must be absolute");
 
     let options = CommandOptions {
@@ -171,51 +222,51 @@ pub fn query_active_flows_with_bin(lune_bin: &Path) -> ActiveLuneFlows {
             stderr_tail,
             ..
         } if stderr_tail.contains("lune: worktrees are named by their ids") => {
-            ActiveLuneFlows::ProbeFailed(stderr_tail.trim().to_string())
+            LuneFlows::ProbeFailed(stderr_tail.trim().to_string())
         }
         CommandOutcome::Completed {
             exit: ProcessExit::Success,
             stdout: StdoutCapture::Complete { text, .. },
             ..
         } => match parse_lune_flow_list(&text) {
-            Ok(active) => ActiveLuneFlows::Active(active),
-            Err(err) => ActiveLuneFlows::ProbeFailed(err),
+            Ok(flows) => LuneFlows::Listed(flows),
+            Err(err) => LuneFlows::ProbeFailed(err),
         },
         CommandOutcome::Completed {
             exit: ProcessExit::NonZero(code),
             ..
-        } if code == LUNE_NO_DAEMON_EXIT_CODE => ActiveLuneFlows::NoDaemon,
+        } if code == LUNE_NO_DAEMON_EXIT_CODE => LuneFlows::NoDaemon,
         CommandOutcome::Completed {
             exit: ProcessExit::Success,
             stdout: StdoutCapture::Truncated { .. },
             ..
-        } => ActiveLuneFlows::ProbeFailed(
+        } => LuneFlows::ProbeFailed(
             "lune flow list stdout exceeded SUBPROCESS_OUTPUT_BYTES_MAX".to_string(),
         ),
         CommandOutcome::Completed {
             exit: ProcessExit::Success,
             stdout: StdoutCapture::NotCaptured { .. },
             ..
-        } => unreachable!("query_active_flows requested StdoutConfig::Capture"),
+        } => unreachable!("query_flows requested StdoutConfig::Capture"),
         other => {
             let detail = other
                 .failure_detail()
                 .expect("non-success CommandOutcome always has failure_detail");
-            ActiveLuneFlows::ProbeFailed(detail)
+            LuneFlows::ProbeFailed(detail)
         }
     }
 }
 
-/// Parse stdout of `lune flow list` into the set of worktrees with running flows.
+/// Parse stdout of `lune flow list` into the state of each worktree's flow.
 ///
 /// A summary needs an absolute path, a flow and mode, an optional agent,
 /// and a badge. An unresolved worktree ID makes the snapshot unsafe to use.
-pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, String> {
+pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, FlowState>, String> {
     if raw.len() > SUBPROCESS_OUTPUT_BYTES_MAX {
         return Err("lune flow list output exceeded SUBPROCESS_OUTPUT_BYTES_MAX".to_string());
     }
 
-    let mut active: HashMap<PathBuf, String> = HashMap::new();
+    let mut flows: HashMap<PathBuf, FlowState> = HashMap::new();
     let max_lines = LUNE_FLOWS_MAX.saturating_mul(4);
     let mut lines_seen: usize = 0;
 
@@ -260,39 +311,27 @@ pub fn parse_lune_flow_list(raw: &str) -> Result<HashMap<PathBuf, String>, Strin
         }
 
         let (worktree, badge) = parse_lune_flow_summary(trimmed_end)?;
-        if !is_flow_badge_running(badge) {
-            continue;
-        }
+        let state = FlowState::of_badge(badge);
 
         let raw_buf = worktree.as_path().to_path_buf();
         let canon_opt = fs::canonicalize(&raw_buf)
             .ok()
             .filter(|canon| canon != &raw_buf);
-
-        let mut new_entries_count: usize = 0;
-        if !active.contains_key(&raw_buf) {
-            new_entries_count += 1;
+        for root in canon_opt.into_iter().chain([raw_buf]) {
+            let kept = flows.entry(root).or_insert_with(|| state.clone());
+            if *kept < state {
+                *kept = state.clone();
+            }
         }
-        if let Some(ref canon) = canon_opt
-            && !active.contains_key(canon)
-        {
-            new_entries_count += 1;
-        }
-        if active.len().saturating_add(new_entries_count) > LUNE_FLOWS_MAX {
+        if flows.len() > LUNE_FLOWS_MAX {
             return Err(format!(
-                "lune flow list exceeded {LUNE_FLOWS_MAX} active flows limit"
+                "lune flow list exceeded {LUNE_FLOWS_MAX} flows limit"
             ));
         }
-
-        let badge_owned = badge.to_string();
-        if let Some(canon) = canon_opt {
-            active.insert(canon, badge_owned.clone());
-        }
-        active.insert(raw_buf, badge_owned);
     }
 
-    assert!(active.len() <= LUNE_FLOWS_MAX);
-    Ok(active)
+    assert!(flows.len() <= LUNE_FLOWS_MAX);
+    Ok(flows)
 }
 
 /// Parse one absolute-path summary before deciding whether it protects a worktree.

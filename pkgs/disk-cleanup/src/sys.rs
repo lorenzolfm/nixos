@@ -3,7 +3,7 @@
 //! All `unsafe` FFI interactions live in this module so the rest of the crate stays
 //! safe Rust with strongly typed boundaries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -1984,27 +1984,117 @@ fn clear_errno() {
     }
 }
 
-/// Return whether any other process currently has its `cwd`, `exe`, or an open
-/// file descriptor pointing to `dir` or any path beneath it.
-pub fn is_dir_busy(dir: &NonRootAbsPath) -> io::Result<bool> {
-    let busy = find_busy_directories(std::slice::from_ref(dir))?;
-    Ok(busy.contains(&0))
+/// What the processes inside a directory say about whether anything there is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Occupancy {
+    /// No process has its `cwd`, `exe` or an open file inside.
+    Empty,
+    /// Only `lune` views and shells at their prompt have their `cwd` inside.
+    Idle,
+    /// Anything else, such as an editor, an agent, a build, a test, git or postgres.
+    Busy,
 }
 
-/// Inspect live processes in one pass and return indices into `dirs` that are
-/// currently referenced by another process (`cwd`, `exe`, or open `fd`).
+/// One live process: what started it, and what it was started as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub argv: Vec<String>,
+}
+
+/// Which target directories, by index, the live processes are in.
+struct ProcessSnapshot {
+    /// Targets some process has its `exe` or an open file in.
+    open: HashSet<usize>,
+    /// Targets each process has its `cwd` in.
+    cwds: HashMap<u32, HashSet<usize>>,
+    processes: Vec<ProcessRow>,
+}
+
+/// Whether a command is a `lune` view or a shell started to read commands at a prompt.
+///
+/// A shell with any other argument runs a command or a script (`bash /nix/store/.../bin/dev`).
+fn is_view_or_prompt(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let name = program.rsplit('/').next().unwrap_or(program);
+    match name.strip_prefix('-').unwrap_or(name) {
+        "lune" => true,
+        "bash" | "dash" | "fish" | "ksh" | "sh" | "zsh" => args.iter().all(|arg| {
+            matches!(
+                arg.as_str(),
+                "-i" | "-l" | "-il" | "-li" | "--interactive" | "--login"
+            )
+        }),
+        _ => false,
+    }
+}
+
+/// The `lune` views and shells at their prompt that have nothing else running under them.
+pub fn idle_pids(processes: &[ProcessRow]) -> HashSet<u32> {
+    let parents: HashMap<u32, u32> = processes
+        .iter()
+        .map(|process| (process.pid, process.parent_pid))
+        .collect();
+    let mut working: HashSet<u32> = HashSet::new();
+    for process in processes {
+        if is_view_or_prompt(&process.argv) {
+            continue;
+        }
+        // Every ancestor waits for it. Each step adds a PID, so a cycle ends the loop too.
+        let mut pid = process.pid;
+        while working.insert(pid) {
+            match parents.get(&pid) {
+                Some(&parent_pid) => pid = parent_pid,
+                None => break,
+            }
+        }
+    }
+    parents
+        .into_keys()
+        .filter(|pid| !working.contains(pid))
+        .collect()
+}
+
+/// Return whether any other process currently has its `cwd`, `exe`, or an open
+/// file descriptor pointing to `dir` or any path beneath it.
+pub fn is_dir_occupied(dir: &NonRootAbsPath) -> io::Result<bool> {
+    Ok(dir_occupancy(dir)? != Occupancy::Empty)
+}
+
+/// Inspect live processes and return what they say about `dir`.
+pub fn dir_occupancy(dir: &NonRootAbsPath) -> io::Result<Occupancy> {
+    let occupancies = inspect_occupancies(std::slice::from_ref(dir))?;
+    Ok(*occupancies.first().expect("one occupancy per dir"))
+}
+
+/// Return indices into `dirs` that are currently referenced by another process
+/// (`cwd`, `exe`, or open `fd`).
+pub fn find_occupied_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
+    let occupancies = inspect_occupancies(dirs)?;
+    Ok(occupancies
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, occupancy)| occupancy != Occupancy::Empty)
+        .map(|(index, _)| index)
+        .collect())
+}
+
+/// Inspect live processes in one pass and return the occupancy of each of `dirs`, in order.
 ///
 /// Always skips the current process (`std::process::id()`) so descriptors opened
 /// by `disk-cleanup` itself do not self-trigger. Fails closed with `Err` if the
 /// OS process table cannot be inspected.
-pub fn find_busy_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
+pub fn inspect_occupancies(dirs: &[NonRootAbsPath]) -> io::Result<Vec<Occupancy>> {
     assert!(
         dirs.len() <= CANDIDATES_MAX,
         "dirs count {} exceeds CANDIDATES_MAX ({CANDIDATES_MAX})",
         dirs.len()
     );
     if dirs.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(Vec::new());
     }
 
     let mut targets = Vec::with_capacity(dirs.len());
@@ -2018,19 +2108,37 @@ pub fn find_busy_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usiz
         }
     }
 
-    let busy = find_busy_directories_platform(&targets)?;
-    assert!(busy.len() <= dirs.len());
-    Ok(busy)
+    let snapshot = snapshot_processes(&targets)?;
+    let idle = idle_pids(&snapshot.processes);
+    let mut occupancies = vec![Occupancy::Empty; dirs.len()];
+    for (pid, indices) in &snapshot.cwds {
+        // A process missing from the table started or ended meanwhile, so it isn't idle.
+        let occupancy = if idle.contains(pid) {
+            Occupancy::Idle
+        } else {
+            Occupancy::Busy
+        };
+        for &index in indices {
+            let slot = occupancies.get_mut(index).expect("index into targets");
+            *slot = (*slot).max(occupancy);
+        }
+    }
+    for &index in &snapshot.open {
+        *occupancies.get_mut(index).expect("index into targets") = Occupancy::Busy;
+    }
+    Ok(occupancies)
 }
 
 #[cfg(target_os = "linux")]
-fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
+fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
     use crate::constants::{PROC_FDS_PER_PID_MAX, PROC_PIDS_MAX};
 
     assert!(!targets.is_empty(), "targets must be non-empty");
     assert!(targets.len() <= CANDIDATES_MAX);
 
-    let mut busy: HashSet<usize> = HashSet::new();
+    let mut open: HashSet<usize> = HashSet::new();
+    let mut cwds: HashMap<u32, HashSet<usize>> = HashMap::new();
+    let mut processes: Vec<ProcessRow> = Vec::new();
     let self_pid = std::process::id();
     let self_exe = fs::read_link("/proc/self/exe").ok();
     let self_exe_clean = self_exe
@@ -2040,7 +2148,7 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
 
     let mut pids_seen_count: usize = 0;
     for entry_result in proc_entries {
-        if busy.len() == targets.len() {
+        if open.len() == targets.len() {
             break;
         }
         pids_seen_count = pids_seen_count.saturating_add(1);
@@ -2056,11 +2164,12 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
         let Some(pid) = parse_ascii_pid(file_name.as_os_str()) else {
             continue;
         };
+        let pid_path = entry.path();
+        processes.extend(read_process_row(pid, &pid_path));
         if pid == self_pid {
             continue;
         }
 
-        let pid_path = entry.path();
         if let Ok(exe) = fs::read_link(pid_path.join("exe")) {
             let exe_clean = strip_deleted_suffix(exe.as_os_str());
             // Skip mid-fork children before `execve` (which temporarily share our
@@ -2068,15 +2177,13 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
             if self_exe_clean.is_some_and(|own_exe| exe_clean == own_exe) {
                 continue;
             }
-            mark_matching_targets(exe_clean, targets, &mut busy);
-            if busy.len() == targets.len() {
-                break;
-            }
+            mark_matching_targets(exe_clean, targets, &mut open);
         }
         if let Ok(cwd) = fs::read_link(pid_path.join("cwd")) {
-            mark_matching_targets(strip_deleted_suffix(cwd.as_os_str()), targets, &mut busy);
-            if busy.len() == targets.len() {
-                break;
+            let mut indices = HashSet::new();
+            mark_matching_targets(strip_deleted_suffix(cwd.as_os_str()), targets, &mut indices);
+            if !indices.is_empty() {
+                cwds.insert(pid, indices);
             }
         }
 
@@ -2085,7 +2192,7 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
         };
         let mut fds_seen_count: usize = 0;
         for fd_result in fd_entries {
-            if busy.len() == targets.len() {
+            if open.len() == targets.len() {
                 break;
             }
             fds_seen_count = fds_seen_count.saturating_add(1);
@@ -2106,90 +2213,178 @@ fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usi
             mark_matching_targets(
                 strip_deleted_suffix(fd_target.as_os_str()),
                 targets,
-                &mut busy,
+                &mut open,
             );
         }
     }
 
-    assert!(busy.len() <= targets.len());
-    Ok(busy)
+    Ok(ProcessSnapshot {
+        open,
+        cwds,
+        processes,
+    })
+}
+
+/// Read a process's parent and arguments, or `None` if it is gone.
+#[cfg(target_os = "linux")]
+fn read_process_row(pid: u32, pid_path: &Path) -> Option<ProcessRow> {
+    use std::io::Read;
+
+    use crate::constants::PROCESS_ARGV_BYTES_MAX;
+
+    // `pid (name) state ppid ...`, where the name can hold spaces and parentheses.
+    let stat = fs::read(pid_path.join("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&stat);
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let parent_pid = after_name.split_whitespace().nth(1)?.parse::<u32>().ok()?;
+
+    let mut cmdline = Vec::new();
+    fs::File::open(pid_path.join("cmdline"))
+        .ok()?
+        .take(PROCESS_ARGV_BYTES_MAX)
+        .read_to_end(&mut cmdline)
+        .ok()?;
+    let argv = cmdline
+        .strip_suffix(b"\0")
+        .unwrap_or(&cmdline)
+        .split(|&byte| byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    Some(ProcessRow {
+        pid,
+        parent_pid,
+        argv,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn find_busy_directories_platform(targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
-    use std::time::Duration;
-
-    use crate::constants::{LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS};
-    use crate::process::{
-        self, CommandOptions, CommandOutcome, StderrConfig, StdoutCapture, StdoutConfig,
+fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
+    use crate::constants::{
+        LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS, PS_STREAM_LINES_MAX, PS_TIMEOUT_SECONDS,
     };
 
     assert!(!targets.is_empty(), "targets must be non-empty");
     assert!(targets.len() <= CANDIDATES_MAX);
 
-    let stream_lines_max =
-        NonZeroU64::new(LSOF_STREAM_LINES_MAX).expect("LSOF_STREAM_LINES_MAX > 0");
-    let options = CommandOptions {
-        program: OsString::from("/usr/sbin/lsof"),
-        args: vec![
-            OsString::from("-n"),
-            OsString::from("-P"),
-            OsString::from("-F"),
-            OsString::from("pn"),
-        ],
-        timeout: Duration::from_secs(LSOF_TIMEOUT_SECONDS),
-        env_override: None,
-        privilege_drop: None,
-        stream_lines_max,
+    let self_pid = std::process::id();
+    let mut open: HashSet<usize> = HashSet::new();
+    let mut cwds: HashMap<u32, HashSet<usize>> = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+    let mut is_cwd = false;
+    stream_lines(
+        "/usr/sbin/lsof",
+        &["-n", "-P", "-F", "pfn"],
+        LSOF_TIMEOUT_SECONDS,
+        LSOF_STREAM_LINES_MAX,
+        |line| {
+            if let Some(pid_text) = line.strip_prefix('p') {
+                current_pid = pid_text.trim().parse::<u32>().ok();
+                is_cwd = false;
+            } else if let Some(descriptor) = line.strip_prefix('f') {
+                is_cwd = descriptor == "cwd";
+            } else if let Some(path_text) = line.strip_prefix('n')
+                && current_pid != Some(self_pid)
+                && path_text.starts_with('/')
+            {
+                let path = Path::new(path_text);
+                match current_pid {
+                    Some(pid) if is_cwd => {
+                        let mut indices = HashSet::new();
+                        mark_matching_targets(path, targets, &mut indices);
+                        if !indices.is_empty() {
+                            cwds.entry(pid).or_default().extend(indices);
+                        }
+                    }
+                    _ => mark_matching_targets(path, targets, &mut open),
+                }
+            }
+        },
+    )?;
+
+    // After lsof, so that a process started in between counts against its parents. Unless
+    // the width is unlimited (`-ww`), a cut-off command line could hide a shell's script.
+    let mut processes: Vec<ProcessRow> = Vec::new();
+    stream_lines(
+        "/bin/ps",
+        &["-axww", "-o", "pid=,ppid=,args="],
+        PS_TIMEOUT_SECONDS,
+        PS_STREAM_LINES_MAX,
+        |line| processes.extend(parse_ps_row(line)),
+    )?;
+
+    Ok(ProcessSnapshot {
+        open,
+        cwds,
+        processes,
+    })
+}
+
+/// Run a system tool and pass each line of its output to `on_line`. Fails unless the tool
+/// succeeds with fewer than `lines_max` lines, so callers never act on part of its output.
+#[cfg(target_os = "macos")]
+fn stream_lines(
+    program: &str,
+    args: &[&str],
+    timeout_seconds: u64,
+    lines_max: u64,
+    on_line: impl FnMut(&str),
+) -> io::Result<()> {
+    use std::time::Duration;
+
+    use crate::process::{
+        self, CommandOptions, CommandOutcome, StderrConfig, StdoutCapture, StdoutConfig,
     };
 
-    let self_pid = std::process::id();
-    let mut current_pid: Option<u32> = None;
-    let mut busy: HashSet<usize> = HashSet::new();
-
+    let options = CommandOptions {
+        program: OsString::from(program),
+        args: args.iter().map(OsString::from).collect(),
+        timeout: Duration::from_secs(timeout_seconds),
+        env_override: None,
+        privilege_drop: None,
+        stream_lines_max: NonZeroU64::new(lines_max).expect("lines_max > 0"),
+    };
     let outcome = process::run_command_streaming(
         &options,
         StdoutConfig::StreamOnly {
-            on_line: Some(|line: &str| {
-                if busy.len() == targets.len() {
-                    return;
-                }
-                if let Some(pid_text) = line.strip_prefix('p') {
-                    current_pid = pid_text.trim().parse::<u32>().ok();
-                } else if let Some(path_text) = line.strip_prefix('n')
-                    && current_pid != Some(self_pid)
-                    && path_text.starts_with('/')
-                {
-                    mark_matching_targets(Path::new(path_text), targets, &mut busy);
-                }
-            }),
+            on_line: Some(on_line),
         },
         StderrConfig::<fn(&str)>::Piped {
             tail_bytes_max: 4096,
             on_line: None,
         },
     );
-
     if let Some(detail) = outcome.failure_detail() {
-        return Err(io::Error::other(format!("lsof failed: {detail}")));
+        return Err(io::Error::other(format!("{program} failed: {detail}")));
     }
     if let CommandOutcome::Completed {
         stdout: StdoutCapture::NotCaptured { lines_count },
         ..
     } = outcome
-        && lines_count >= LSOF_STREAM_LINES_MAX
-        && busy.len() < targets.len()
+        && lines_count >= lines_max
     {
         return Err(io::Error::other(format!(
-            "lsof output reached {LSOF_STREAM_LINES_MAX} lines limit"
+            "{program} output reached {lines_max} lines limit"
         )));
     }
-    assert!(busy.len() <= targets.len());
-    Ok(busy)
+    Ok(())
+}
+
+/// Parse a `ps -o pid=,ppid=,args=` row. `ps` joins arguments with spaces, so one that holds
+/// a space splits here. A bare shell has none to split.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_ps_row(line: &str) -> Option<ProcessRow> {
+    let mut fields = line.split_whitespace();
+    let pid = fields.next()?.parse::<u32>().ok()?;
+    let parent_pid = fields.next()?.parse::<u32>().ok()?;
+    Some(ProcessRow {
+        pid,
+        parent_pid,
+        argv: fields.map(str::to_owned).collect(),
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn find_busy_directories_platform(_targets: &[PathBuf]) -> io::Result<HashSet<usize>> {
+fn snapshot_processes(_targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "process directory inspection is not supported on this platform",
@@ -2213,15 +2408,15 @@ fn strip_deleted_suffix(raw: &OsStr) -> &Path {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], busy: &mut HashSet<usize>) {
-    assert!(busy.len() <= targets.len());
+fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], matched: &mut HashSet<usize>) {
+    assert!(matched.len() <= targets.len());
     for (index, dir) in targets.iter().enumerate() {
-        if busy.contains(&index) {
+        if matched.contains(&index) {
             continue;
         }
         if candidate == dir.as_path() || candidate.starts_with(dir.as_path()) {
-            busy.insert(index);
+            matched.insert(index);
         }
     }
-    assert!(busy.len() <= targets.len());
+    assert!(matched.len() <= targets.len());
 }

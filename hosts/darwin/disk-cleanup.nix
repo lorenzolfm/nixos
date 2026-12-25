@@ -4,9 +4,9 @@
 # Runs as a root launchd daemon so it can prune old nix-darwin system
 # generations under /nix/var/nix/profiles/system as well as run
 # nix-collect-garbage; everything under /Users/lorenzo and macOS notifications
-# run as `lorenzo`. Quiet when free space is at or above 15% and
-# diskCleanup.targetFreeGib; logs to /var/log/disk-cleanup.log and notifies via
-# terminal-notifier when space is freed.
+# run as `lorenzo`. Quiet while the disk is less than diskCleanup.maxUsedPercent
+# full; logs to /var/log/disk-cleanup.log and notifies via terminal-notifier when
+# space is freed.
 #
 # With diskCleanup.emergencyFreeGib, free space below that floor also deletes the
 # Rust target/ dirs of running lune flows, open shells and active Cargo builds
@@ -26,10 +26,13 @@
   };
 in {
   options.diskCleanup = {
-    targetFreeGib = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 0;
-      description = "Clean when free space is below this many GiB, besides below 15%.";
+    maxUsedPercent = lib.mkOption {
+      type = lib.types.ints.between 1 100;
+      default = 85;
+      description = ''
+        Clean when the disk is this full, until it is less full. Counts every volume of
+        the APFS container, as GNU df does; macOS's own df reads a few points lower.
+      '';
     };
     emergencyFreeGib = lib.mkOption {
       type = lib.types.ints.unsigned;
@@ -44,8 +47,8 @@ in {
         "${lib.getExe package}"
         "--user"
         user
-        "--target-free-gib"
-        (toString cfg.targetFreeGib)
+        "--threshold"
+        (toString cfg.maxUsedPercent)
         "--emergency-free-gib"
         (toString cfg.emergencyFreeGib)
       ];

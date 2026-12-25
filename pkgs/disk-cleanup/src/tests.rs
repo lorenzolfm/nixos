@@ -25,7 +25,9 @@ use crate::constants::{
 };
 use crate::git;
 use crate::ipc::{UserPhaseStats, encode_user_phase_stats_json, parse_user_phase_stats_json};
-use crate::lune::{ActiveLuneFlows, LuneProtection, is_flow_badge_running, parse_lune_flow_list};
+use crate::lune::{
+    FlowState, LuneFlows, LuneProtection, is_flow_badge_running, parse_lune_flow_list,
+};
 use crate::process::{
     CommandOptions, CommandOutcome, PrivilegeDrop, ProcessExit, StderrConfig, StdoutCapture,
     StdoutConfig, run_command_streaming,
@@ -38,7 +40,8 @@ use crate::scan::{
 };
 use crate::sys::{
     self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
-    OpenedRmtreeDir, RmtreeError, UnsafeReason, safe_rmtree, safe_rmtree_with_batch_max,
+    Occupancy, OpenedRmtreeDir, ProcessRow, RmtreeError, UnsafeReason, parse_ps_row, safe_rmtree,
+    safe_rmtree_with_batch_max,
 };
 use crate::testdb::{parse_test_database_name, posix_cksum};
 use crate::types::{
@@ -1426,6 +1429,39 @@ fn stat_filesystem_exact_integer_ceiling() {
     assert_eq!(usage.device_id, 42);
 }
 
+/// `df -k` on the MacBook on 2026-12-25, when the garimpo gate read 80% and kept the worker
+/// out. macOS's own `df` said 76%: it leaves out the other volumes of the APFS container.
+#[test]
+fn disk_percentage_matches_the_garimpo_gate_and_triggers_below_its_lease_limit() {
+    let usage_with_free_kib = |free_kib: u64| {
+        compute_disk_usage(
+            &AbsPath::root(),
+            FilesystemStat {
+                device_id: 1,
+                fragment_size_bytes: NonZeroU64::new(4096).expect("4096 > 0"),
+                blocks_total: 482_797_652 / 4,
+                blocks_free: free_kib / 4,
+                blocks_available: free_kib / 4,
+            },
+        )
+    };
+    assert_eq!(usage_with_free_kib(100_928_104).used_percent.get(), 80);
+
+    // The macbook host cleans from 78%, two points before the gate stops the worker.
+    let threshold = ThresholdPercent::try_from_i64(78).expect("78%");
+    let triggers = |used_percent: u64| {
+        let usage = usage_with_free_kib(482_797_652 * (100 - used_percent) / 100 + 4);
+        assert_eq!(u64::from(usage.used_percent.get()), used_percent);
+        matches!(
+            decide_trigger(&usage, threshold, TargetFreeGib::ZERO, false),
+            TriggerDecision::RunPressure { .. }
+        )
+    };
+    assert!(!triggers(77));
+    assert!(triggers(78));
+    assert!(triggers(79));
+}
+
 #[test]
 fn threshold_trigger_and_notification_decisions() {
     let gib = 1024_u64.pow(3);
@@ -2521,7 +2557,7 @@ fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
     let mut observed_busy = false;
     let open_mutants_path = NonRootAbsPath::from_absolute(&open_mutants).expect("valid path");
     for _ in 0..50 {
-        if sys::is_dir_busy(&open_mutants_path).unwrap_or(false) {
+        if sys::is_dir_occupied(&open_mutants_path).unwrap_or(false) {
             observed_busy = true;
             break;
         }
@@ -2861,6 +2897,17 @@ fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
     );
 }
 
+/// The badge of the running flow at `path`, or `None` if it is stopped, merged or not listed.
+fn running_badge<'a>(
+    flows: &'a std::collections::HashMap<std::path::PathBuf, FlowState>,
+    path: &str,
+) -> Option<&'a str> {
+    match flows.get(Path::new(path)) {
+        Some(FlowState::Running(badge)) => Some(badge),
+        Some(FlowState::Merged | FlowState::Stopped) | None => None,
+    }
+}
+
 #[test]
 fn lune_flow_list_accepts_github_quota_with_and_without_reset_times() {
     for quota in [
@@ -2875,21 +2922,11 @@ fn lune_flow_list_accepts_github_quota_with_and_without_reset_times() {
              /projects/queued  default (unattended)  codex  queued\n\
              /projects/done  review (unattended)  claude  fixed\n"
         );
-        let active = parse_lune_flow_list(&sample).expect("parse quota and flow rows");
-        assert_eq!(
-            active
-                .get(Path::new("/projects/running"))
-                .map(String::as_str),
-            Some("3/3 CI")
-        );
-        assert_eq!(
-            active
-                .get(Path::new("/projects/queued"))
-                .map(String::as_str),
-            Some("queued")
-        );
-        assert!(!active.contains_key(Path::new("/home/lorenzo/Projects/misc/cdk/bls")));
-        assert!(!active.contains_key(Path::new("/projects/done")));
+        let flows = parse_lune_flow_list(&sample).expect("parse quota and flow rows");
+        assert_eq!(running_badge(&flows, "/projects/running"), Some("3/3 CI"));
+        assert_eq!(running_badge(&flows, "/projects/queued"), Some("queued"));
+        assert!(running_badge(&flows, "/home/lorenzo/Projects/misc/cdk/bls").is_none());
+        assert!(running_badge(&flows, "/projects/done").is_none());
     }
 }
 
@@ -2901,20 +2938,16 @@ fn lune_flow_list_preserves_full_badges_with_and_without_an_agent() {
              /projects/future  default (unattended)  {agent}new status (CI)  merged\n\
              /projects/paused  default (unattended)  {agent}GitHub rate limit\n"
         );
-        let active = parse_lune_flow_list(&sample).expect("parse full badges");
+        let flows = parse_lune_flow_list(&sample).expect("parse full badges");
         assert_eq!(
-            active
-                .get(Path::new("/projects/running"))
-                .map(String::as_str),
+            running_badge(&flows, "/projects/running"),
             Some("1/3 review  paused")
         );
         assert_eq!(
-            active
-                .get(Path::new("/projects/future"))
-                .map(String::as_str),
+            running_badge(&flows, "/projects/future"),
             Some("new status (CI)  merged")
         );
-        assert!(!active.contains_key(Path::new("/projects/paused")));
+        assert!(running_badge(&flows, "/projects/paused").is_none());
     }
 }
 
@@ -2940,8 +2973,8 @@ fn lune_probe_fails_closed_when_lune_cannot_load_worktree_paths() {
     .expect("write fake lune");
     chmod(&lune, 0o755);
     assert!(matches!(
-        crate::lune::query_active_flows_with_bin(&lune),
-        ActiveLuneFlows::ProbeFailed(reason) if reason.contains("lookup failed")
+        crate::lune::query_flows_with_bin(&lune),
+        LuneFlows::ProbeFailed(reason) if reason.contains("lookup failed")
     ));
 }
 
@@ -2986,42 +3019,30 @@ flows: default
 /home/lorenzo/Projects/misc/other/future-stage  default (unattended)  brand new running state
 ";
 
-    let active = parse_lune_flow_list(sample).expect("parse sample lune flow list");
+    let flows = parse_lune_flow_list(sample).expect("parse sample lune flow list");
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/hohoyou/issue-125"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/hohoyou/issue-125"),
         Some("3/3 in line")
     );
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/lune/issue-1252"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/lune/issue-1252"),
         Some("1/3 implement")
     );
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/homelab/issue-642"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/homelab/issue-642"),
         Some("2/3 review")
     );
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/garimpo/issue-74"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/garimpo/issue-74"),
         Some("3/3 CI")
     );
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/hohoyou/issue-6"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/hohoyou/issue-6"),
         Some("3/3 rebase")
     );
     // Unrecognized future badge fails closed as active.
     assert_eq!(
-        active
-            .get(Path::new("/home/lorenzo/Projects/misc/other/future-stage"))
-            .map(String::as_str),
+        running_badge(&flows, "/home/lorenzo/Projects/misc/other/future-stage"),
         Some("brand new running state")
     );
 
@@ -3033,7 +3054,7 @@ flows: default
         "/home/lorenzo/Projects/misc/hohoyou/fix-main-samples",
     ] {
         assert!(
-            !active.contains_key(Path::new(inactive)),
+            running_badge(&flows, inactive).is_none(),
             "inactive flow should not be marked active: {inactive}"
         );
     }
@@ -3150,7 +3171,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
     let wt_open_shell_path = NonRootAbsPath::from_absolute(&wt_open_shell).expect("valid path");
     let mut shell_observed = false;
     for _ in 0..50 {
-        if sys::is_dir_busy(&wt_open_shell_path).unwrap_or(false) {
+        if sys::is_dir_occupied(&wt_open_shell_path).unwrap_or(false) {
             shell_observed = true;
             break;
         }
@@ -3158,9 +3179,12 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
     }
     assert!(shell_observed, "child shell should mark wt-open-shell busy");
 
-    let mut active_map = std::collections::HashMap::new();
-    active_map.insert(wt_running_flow.clone(), "3/3 CI".to_string());
-    let active_flows = ActiveLuneFlows::Active(active_map);
+    let mut flow_states = std::collections::HashMap::new();
+    flow_states.insert(
+        wt_running_flow.clone(),
+        FlowState::Running("3/3 CI".to_string()),
+    );
+    let active_flows = LuneFlows::Listed(flow_states);
 
     let pressure_strategy = CleanupStrategy::Pressure {
         target_free_bytes: 150 * 1024 * 1024 * 1024,
@@ -3230,7 +3254,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
             result_age: AgeDurationNs::DEFAULT_RESULT,
             strategy: pressure_strategy,
         },
-        &ActiveLuneFlows::ProbeFailed("luned socket timeout".to_string()),
+        &LuneFlows::ProbeFailed("luned socket timeout".to_string()),
     );
     assert!(
         failed_scan.target_candidates.is_empty(),
@@ -3346,8 +3370,8 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         link_wt.display()
     ));
     let overflow_err = parse_lune_flow_list(&raw_list)
-        .expect_err("symlinked flow pushing active map above LUNE_FLOWS_MAX must fail closed");
-    assert!(overflow_err.contains("active flows limit"));
+        .expect_err("symlinked flow pushing the map above LUNE_FLOWS_MAX must fail closed");
+    assert!(overflow_err.contains("flows limit"));
 
     // 2. `LuneProtection` fails closed on non-worktree projects when probe failed,
     //    and protects a subdirectory `lune` flow (e.g. `app/backend` protecting `app/backend/target`).
@@ -3372,7 +3396,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
             result_age: AgeDurationNs::DEFAULT_RESULT,
             strategy: DEFAULT_AGE_STRATEGY,
         },
-        &ActiveLuneFlows::ProbeFailed("luned unreachable".to_string()),
+        &LuneFlows::ProbeFailed("luned unreachable".to_string()),
     );
     assert!(
         failed_probe_scan.target_candidates.is_empty(),
@@ -3384,9 +3408,8 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         "flows: default\n{}  default (unattended)  1/3 implement\n",
         backend_dir.display()
     );
-    let sub_flows = ActiveLuneFlows::Active(
-        parse_lune_flow_list(&sub_flow_list).expect("parse subdir flow list"),
-    );
+    let sub_flows =
+        LuneFlows::Listed(parse_lune_flow_list(&sub_flow_list).expect("parse subdir flow list"));
     let app_non_root = NonRootAbsPath::from_absolute(&app_dir).expect("app_dir");
     let target_non_root = NonRootAbsPath::from_absolute(&backend_target).expect("backend_target");
     assert_eq!(
@@ -3466,7 +3489,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
             result_age: AgeDurationNs::DEFAULT_RESULT,
             strategy: DEFAULT_AGE_STRATEGY,
         },
-        &ActiveLuneFlows::NoDaemon,
+        &LuneFlows::NoDaemon,
     );
     assert_eq!(clean_scan.target_candidates.len(), 1);
     let expired_deadline = Instant::now()
@@ -3591,7 +3614,7 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
     let idle_target = fx.make_cargo_project("idle-app", 48.0, Some("CACHEDIR.TAG"), true);
     let busy_target = fx.make_cargo_project("busy-app", 0.0, Some("CACHEDIR.TAG"), true);
     let busy_project = busy_target.as_path().parent().expect("busy-app dir");
-    let flows = ActiveLuneFlows::Active(
+    let flows = LuneFlows::Listed(
         parse_lune_flow_list(&format!(
             "flows: default\n{}  default (unattended)  2/3 implement\n",
             busy_project.display()
@@ -3770,4 +3793,164 @@ fn test_databases_worker_flags_are_validated() {
         ));
     }
     assert!(matches!(parse(&worker[..5]), ParseOutcome::Error(_)));
+}
+
+#[test]
+fn only_lune_views_and_shells_at_their_prompt_are_idle() {
+    // Rows as `ps` prints them on the MacBook.
+    let idle = [
+        "10 1 /nix/store/3h01-luned-0.3.0/bin/lune _ship --continued /Users/l/.local/state/lune/1",
+        "11 1 -/run/current-system/sw/bin/fish",
+        "12 1 -zsh",
+        "13 1 /bin/zsh -il",
+        // A shell in a lune view: both only wait.
+        "14 1 lune",
+        "15 14 fish --login",
+    ];
+    let busy = [
+        "20 1 /nix/store/qw8q-bash-5.3p20/bin/bash /nix/store/hn5l-dev-clippy/bin/dev clippy",
+        "21 1 fish -c lune bridge",
+        "22 1 bash -s",
+        "23 1 postgres -D /Users/l/Projects/misc/palheiro/main/.postgres/data",
+        "24 1 git status",
+        "25 1 nvim src/main.rs",
+        // A view and the shell in it wait for the build, wherever that runs.
+        "26 1 lune _ship --continued /Users/l/.local/state/lune/2",
+        "27 26 -zsh",
+        "28 27 cargo build",
+        // `ps` prints a process it can't read, or one that exited, without arguments.
+        "29 1",
+    ];
+    let processes: Vec<ProcessRow> = idle
+        .iter()
+        .chain(&busy)
+        .map(|line| parse_ps_row(line).expect("parse ps row"))
+        .collect();
+    let mut found: Vec<u32> = sys::idle_pids(&processes).into_iter().collect();
+    found.sort_unstable();
+    assert_eq!(found, vec![10, 11, 12, 13, 14, 15]);
+
+    assert_eq!(parse_ps_row("  PID  PPID ARGS"), None);
+    // A parent loop, which PID reuse during the listing could make, must not hang.
+    let looped = ["1 2 cargo build", "2 1 -zsh"].map(|line| parse_ps_row(line).expect("row"));
+    assert!(sys::idle_pids(&looped).is_empty());
+}
+
+/// A shell waiting at its prompt in `dir`, as a lune pane or terminal leaves one.
+fn spawn_idle_shell(dir: &Path) -> ChildGuard {
+    ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .current_dir(dir)
+            .spawn()
+            .expect("spawn idle shell"),
+    )
+}
+
+fn wait_for_occupancy(dir: &Path, expected: Occupancy) {
+    let dir = NonRootAbsPath::from_absolute(dir).expect("valid path");
+    let mut last = None;
+    for _ in 0..50 {
+        last = sys::dir_occupancy(&dir).ok();
+        if last == Some(expected) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{} is {last:?}, expected {expected:?}", dir.display());
+}
+
+#[test]
+fn idle_sessions_protect_a_target_only_while_its_worktree_may_be_in_use() {
+    let fx = TestFixture::new("idle-sessions");
+    let projects = fx.projects_dir();
+    let make = |name: &str, age_hours: f64| {
+        let target = fx.make_cargo_project(name, age_hours, Some("CACHEDIR.TAG"), true);
+        let project = target.as_path().parent().expect("project").to_path_buf();
+        (project, target)
+    };
+    let (merged, merged_target) = make("merged", 0.1);
+    let (stopped, _) = make("stopped", 48.0);
+    let (no_flow_old, no_flow_old_target) = make("no-flow-old", 2.0);
+    let (no_flow_recent, _) = make("no-flow-recent", 0.5);
+    let (merged_working, _) = make("merged-working", 48.0);
+    let (merged_open_file, _) = make("merged-open-file", 48.0);
+
+    let mut sessions: Vec<ChildGuard> = [
+        &merged,
+        &stopped,
+        &no_flow_old,
+        &no_flow_recent,
+        &merged_open_file,
+    ]
+    .into_iter()
+    .map(|dir| spawn_idle_shell(dir))
+    .collect();
+    // A shell whose command runs elsewhere, as `dev` does while it builds in the Nix store.
+    sessions.push(ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "(cd / && exec sleep 30); :"])
+            .current_dir(&merged_working)
+            .spawn()
+            .expect("spawn working shell"),
+    ));
+    // Only a `cwd` is idle: a process that also holds a file open there is using it.
+    let held = fs::File::create(merged_open_file.join("notes.txt")).expect("create notes.txt");
+    sessions.push(ChildGuard(
+        std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(held)
+            .current_dir(&merged_open_file)
+            .spawn()
+            .expect("spawn shell with an open file"),
+    ));
+    for dir in [&merged, &stopped, &no_flow_old, &no_flow_recent] {
+        wait_for_occupancy(dir, Occupancy::Idle);
+    }
+    for dir in [&merged_working, &merged_open_file] {
+        wait_for_occupancy(dir, Occupancy::Busy);
+    }
+
+    let mut list = String::from("flows: default\n");
+    for (dir, badge) in [
+        (&merged, "merged"),
+        (&stopped, "checks still pending"),
+        (&merged_working, "merged"),
+        (&merged_open_file, "merged"),
+    ] {
+        list.push_str(&format!(
+            "{}  default (unattended)  claude  {badge}\n",
+            dir.display()
+        ));
+    }
+    let flows = LuneFlows::Listed(parse_lune_flow_list(&list).expect("parse flow list"));
+    let scan_with = |flows: &LuneFlows| {
+        let scan = scan_projects_with_flows(
+            &projects,
+            &ProjectScanConfig {
+                now_ns: fx.now_ns,
+                result_age: AgeDurationNs::DEFAULT_RESULT,
+                strategy: CleanupStrategy::Pressure {
+                    target_free_bytes: u64::MAX,
+                    threshold: ThresholdPercent::DEFAULT,
+                    emergency: EmergencyFloor::Disarmed,
+                },
+            },
+            flows,
+        );
+        let mut paths: Vec<NonRootAbsPath> = scan
+            .target_candidates
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect();
+        paths.sort_by(|left, right| left.as_os_str().cmp(right.as_os_str()));
+        (paths, scan.targets_skipped_active_count)
+    };
+
+    assert_eq!(
+        scan_with(&flows),
+        (vec![merged_target, no_flow_old_target], 4)
+    );
+    // Without an answer from luned, a missing flow means nothing.
+    assert_eq!(scan_with(&LuneFlows::NoDaemon), (Vec::new(), 6));
 }

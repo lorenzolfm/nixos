@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -420,6 +420,16 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
 
     let (running_dir, running_target) = make_fresh_project("wt-running");
     let (paused_dir, paused_target) = make_fresh_project("wt-paused");
+    let (merged_dir, merged_target) = make_fresh_project("wt-merged");
+    let (recent_dir, recent_target) = make_fresh_project("wt-recent");
+    // Shells left open at their prompt. The scan and the recheck before the delete both see them.
+    let mut idle_shells = [&merged_dir, &recent_dir].map(|dir| {
+        Command::new("/bin/sh")
+            .stdin(Stdio::piped())
+            .current_dir(dir)
+            .spawn()
+            .expect("spawn idle shell")
+    });
 
     // Fake `lune` reporting `wt-running` as actively implementing and `wt-paused` as paused.
     write_executable(
@@ -431,9 +441,11 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
              echo 'future: new header'\n\
              echo '{}  default (unattended)  codex  1/3 implement'\n\
              echo '{}  default (unattended)  claude  paused'\n\
-             echo '  you paused it at land; resume when ready'\n",
+             echo '  you paused it at land; resume when ready'\n\
+             echo '{}  default (unattended)  claude  merged'\n",
             running_dir.display(),
             paused_dir.display(),
+            merged_dir.display(),
         ),
     );
     write_executable(&fake_bin.join("nix-env"), "#!/bin/sh\nexit 0\n");
@@ -460,6 +472,10 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
         .env("JOURNAL_STREAM", "1")
         .output()
         .expect("run disk-cleanup");
+    for shell in &mut idle_shells {
+        let _ = shell.kill();
+        let _ = shell.wait();
+    }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -473,6 +489,14 @@ fn cli_pressure_mode_protects_running_lune_flow_cleans_paused_and_logs_skips() {
     assert!(
         !paused_target.exists(),
         "paused worktree fresh target/ should be deleted under pressure; stderr:\n{stderr}"
+    );
+    assert!(
+        !merged_target.exists(),
+        "an idle shell must not keep a merged flow's target/; stderr:\n{stderr}"
+    );
+    assert!(
+        recent_target.exists() && stderr.contains("open lune view or shell, used within the hour"),
+        "an idle shell must keep a recent target/ without a flow; stderr:\n{stderr}"
     );
     // The scan and the pre-deletion recheck both see the same header.
     assert_eq!(

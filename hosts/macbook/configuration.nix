@@ -1,5 +1,9 @@
 # The personal Mac. Everything both Macs share is in ../darwin.
-{lib, ...}: {
+{
+  config,
+  lib,
+  ...
+}: {
   imports = [
     ../darwin/configuration.nix
     ../common/colab-llm.nix
@@ -26,11 +30,12 @@
     /usr/bin/pmset -b sleep 60
   '';
 
-  # This Mac runs CI and lune flows on a 460 GiB disk, and has lost 38 GiB of
-  # free space in 70 minutes. So clean well before the shared 15% (69 GiB), and
-  # keep a floor for when everything left to clean is in use.
+  # The garimpo worker stops at its gate's lease limit (80%), and CI then waits
+  # until the disk is below it again. So clean from two points earlier: this disk
+  # (460 GiB) has filled by 38 GiB in 70 minutes, about 3 GiB per cleanup
+  # interval. Keep a floor for when everything left to clean is in use.
   diskCleanup = {
-    targetFreeGib = 100;
+    maxUsedPercent = config.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent - 2;
     emergencyFreeGib = 40;
   };
 

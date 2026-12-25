@@ -27,7 +27,7 @@ use crate::constants::{
     TEST_DATABASE_LOCK_NAME, TEST_DATABASE_STOP_TIMEOUT_SECONDS, TMP_DIR_ENTRIES_MAX,
 };
 use crate::git;
-use crate::lune::{self, ActiveLuneFlows, LuneProtection};
+use crate::lune::{self, LuneFlows, LuneProtection};
 use crate::process::{self, CommandOptions, StderrConfig, StdoutConfig};
 use crate::scan::dir_disk_usage;
 use crate::sys::{self, AdvisoryLock, OpenedRmtreeDir};
@@ -88,7 +88,7 @@ pub fn clean_test_databases(
 
     // Each database asks again for itself. Asking once first keeps a luned that hangs from
     // costing a timeout for every one of them.
-    if let ActiveLuneFlows::ProbeFailed(err) = lune::query_active_flows() {
+    if let LuneFlows::ProbeFailed(err) = lune::query_flows() {
         stats.errors.push_truncated(format!(
             "kept every test database: lune flow list failed: {err}"
         ));
@@ -221,8 +221,8 @@ fn judge(
             folder.display()
         ));
     }
-    let flows = lune::query_active_flows();
-    if let ActiveLuneFlows::ProbeFailed(err) = &flows {
+    let flows = lune::query_flows();
+    if let LuneFlows::ProbeFailed(err) = &flows {
         return Err(format!("lune flow list failed: {err}"));
     }
     let mut candidates = folders
@@ -231,11 +231,9 @@ fn judge(
         .unwrap_or_default();
     // These two also name folders the walk doesn't reach.
     candidates.extend(started_in.cloned());
-    if let ActiveLuneFlows::Active(active) = &flows {
-        for root in active.keys() {
-            if let Ok(root) = NonRootAbsPath::from_absolute(root) {
-                candidates.extend(folders_of_root(&root));
-            }
+    for root in flows.running_roots() {
+        if let Ok(root) = NonRootAbsPath::from_absolute(root) {
+            candidates.extend(folders_of_root(&root));
         }
     }
     candidates.retain(|folder| posix_cksum(folder.as_os_str().as_bytes()) == database.folder_cksum);
@@ -261,7 +259,7 @@ fn judge(
             )));
         };
         // `dev test` compiles between making the database and connecting to it.
-        match sys::is_dir_busy(&worktree) {
+        match sys::is_dir_occupied(&worktree) {
             Ok(false) => {}
             Ok(true) => {
                 return Ok(Verdict::Keep(format!(
