@@ -20,9 +20,9 @@ use crate::constants::{
     WATCH_PATHS_MAX,
 };
 use crate::git::{self, GitWorktree, RepoBranchState};
-use crate::lune::{self, ActiveLuneFlows, LuneProtection};
+use crate::lune::{self, LuneFlows, LuneProtection};
 use crate::process;
-use crate::sys::{self, CargoTargetLocks, FilesystemStat};
+use crate::sys::{self, CargoTargetLocks, FilesystemStat, Occupancy};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupStrategy, DiskPercent, EntryName, MtimeCutoff,
     NonRootAbsPath, SafeProjectsDir, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
@@ -230,25 +230,66 @@ enum ArtifactProtection {
     Unverifiable(String),
 }
 
+/// Why the `lune` views and idle shells in a candidate's scope protect it, or `None` if they
+/// don't.
+///
+/// They stay open long after the work is done, so they protect nothing once the worktree's
+/// flow merged, or when it has no flow and the artifact has been untouched for an hour.
+/// A flow that stopped before merging may resume, and without `luned` there is no telling.
+pub fn idle_session_protection(
+    flow: LuneProtection<'_>,
+    artifact: &NonRootAbsPath,
+    kind: BuildArtifactKind,
+    now_ns: TimestampNs,
+) -> Option<&'static str> {
+    match flow {
+        LuneProtection::MergedFlow => None,
+        LuneProtection::NoFlow => {
+            let cutoff = MtimeCutoff::AtMost(AgeDurationNs::IDLE_SESSION.cutoff_before(now_ns));
+            match latest_artifact_mtime_ns(
+                artifact,
+                cutoff,
+                TARGET_MTIME_DEPTH_MAX,
+                kind.skip_mtime_children(),
+            ) {
+                TreeFreshness::Stale(_) => None,
+                TreeFreshness::Recent => Some("open lune view or shell, used within the hour"),
+                TreeFreshness::Unreadable(_) | TreeFreshness::LimitExceeded => {
+                    Some("open lune view or shell, last use unreadable")
+                }
+            }
+        }
+        LuneProtection::StoppedFlow
+        | LuneProtection::NoDaemon
+        | LuneProtection::ActiveFlow(_)
+        | LuneProtection::ProbeUnavailable(_) => Some("open lune view or shell"),
+    }
+}
+
 /// Evaluate the activity protections for one candidate, failing closed when a probe failed.
 fn artifact_protection(
     pending: &PendingArtifact,
-    busy_scopes: Option<&HashSet<NonRootAbsPath>>,
-    active_flows: &ActiveLuneFlows,
+    occupied_scopes: Option<&HashMap<NonRootAbsPath, Occupancy>>,
+    flows: &LuneFlows,
+    now_ns: TimestampNs,
 ) -> ArtifactProtection {
-    let Some(busy_set) = busy_scopes else {
+    let Some(occupied) = occupied_scopes else {
         return ArtifactProtection::Active("active-process inspection failed".to_string());
     };
 
     let canon_scope = fs::canonicalize(pending.scope_dir.as_path()).ok();
     let canon_candidate = fs::canonicalize(pending.path.as_path()).ok();
-    match active_flows.protection_for(
+    let flow = flows.protection_for(
         &pending.scope_dir,
         canon_scope.as_deref(),
         Some(&pending.path),
         canon_candidate.as_deref(),
-    ) {
-        LuneProtection::Clear => {}
+    );
+    match flow {
+        LuneProtection::NoDaemon
+        | LuneProtection::NoFlow
+        | LuneProtection::MergedFlow
+        | LuneProtection::StoppedFlow => {}
         LuneProtection::ActiveFlow(badge) => {
             return ArtifactProtection::Active(format!("running lune flow: {badge}"));
         }
@@ -257,11 +298,22 @@ fn artifact_protection(
         }
     }
 
-    if busy_set.contains(&pending.scope_dir) {
-        return ArtifactProtection::Active(format!(
-            "open editor/shell or active process in {}",
-            pending.scope_dir.display()
-        ));
+    match occupied.get(&pending.scope_dir) {
+        None | Some(Occupancy::Empty) => {}
+        Some(Occupancy::Busy) => {
+            return ArtifactProtection::Active(format!(
+                "open editor/shell or active process in {}",
+                pending.scope_dir.display()
+            ));
+        }
+        Some(Occupancy::Idle) => {
+            if let Some(why) = idle_session_protection(flow, &pending.path, pending.kind, now_ns) {
+                return ArtifactProtection::Active(format!(
+                    "{why} in {}",
+                    pending.scope_dir.display()
+                ));
+            }
+        }
     }
 
     if pending.kind == BuildArtifactKind::CargoTarget {
@@ -922,20 +974,21 @@ struct PendingArtifact {
 ///
 /// Never descends into `node_modules`, `target`, tombstones, or hidden directories.
 /// Protects any worktree with a running `lune` flow, open editor/shell, or active
-/// Cargo build lock, and logs why each skipped candidate was skipped.
+/// Cargo build lock, except that an idle session no longer in use doesn't count (see
+/// `idle_session_protection`), and logs why each skipped candidate was skipped.
 pub fn scan_projects(
     projects_dir: &SafeProjectsDir,
     config: &ProjectScanConfig,
 ) -> ProjectScanResult {
-    let active_flows = lune::query_active_flows();
-    scan_projects_with_flows(projects_dir, config, &active_flows)
+    let flows = lune::query_flows();
+    scan_projects_with_flows(projects_dir, config, &flows)
 }
 
-/// Same as `scan_projects` with an injected `ActiveLuneFlows` snapshot (for deterministic tests).
+/// Same as `scan_projects` with an injected `LuneFlows` snapshot (for deterministic tests).
 pub fn scan_projects_with_flows(
     projects_dir: &SafeProjectsDir,
     config: &ProjectScanConfig,
-    active_flows: &ActiveLuneFlows,
+    flows: &LuneFlows,
 ) -> ProjectScanResult {
     let mut result = ProjectScanResult::default();
     if !projects_dir.as_path().is_dir() {
@@ -1257,29 +1310,19 @@ pub fn scan_projects_with_flows(
             unique_scopes.push(artifact.scope_dir.clone());
         }
     }
-    let busy_scopes: Option<HashSet<NonRootAbsPath>> = if unique_scopes.is_empty() {
-        Some(HashSet::new())
-    } else {
-        match sys::find_busy_directories(&unique_scopes) {
-            Ok(busy_indices) => {
-                let mut set = HashSet::with_capacity(busy_indices.len());
-                for (index, scope) in unique_scopes.into_iter().enumerate() {
-                    if busy_indices.contains(&index) {
-                        set.insert(scope);
-                    }
-                }
-                Some(set)
-            }
-            Err(err) => {
-                log(&format!(
-                    "warning: failed to inspect active processes for build candidates: {err}; failing closed"
-                ));
-                None
-            }
+    let occupied_scopes: Option<HashMap<NonRootAbsPath, Occupancy>> = match sys::inspect_occupancies(
+        &unique_scopes,
+    ) {
+        Ok(occupancies) => Some(unique_scopes.into_iter().zip(occupancies).collect()),
+        Err(err) => {
+            log(&format!(
+                "warning: failed to inspect active processes for build candidates: {err}; failing closed"
+            ));
+            None
         }
     };
 
-    if let ActiveLuneFlows::ProbeFailed(err) = active_flows {
+    if let LuneFlows::ProbeFailed(err) = flows {
         log(&format!(
             "warning: lune flow list failed ({err}); failing closed and skipping build artifacts"
         ));
@@ -1291,8 +1334,8 @@ pub fn scan_projects_with_flows(
         git_bin.as_deref(),
         &pending_artifacts,
         &worktree_map,
-        active_flows,
-        busy_scopes.as_ref(),
+        flows,
+        occupied_scopes.as_ref(),
     );
 
     let emergency_armed = matches!(
@@ -1306,18 +1349,19 @@ pub fn scan_projects_with_flows(
         // 1-4. Activity protections: running `lune` flow, open editor/shell, active Cargo
         //      build, or an activity probe that failed (fail closed). Below the emergency
         //      floor, a protected Rust `target/` becomes a last-resort candidate instead.
-        let protection = match artifact_protection(&pending, busy_scopes.as_ref(), active_flows) {
-            ArtifactProtection::Clear => None,
-            ArtifactProtection::Unverifiable(why) => {
-                result.targets_skipped_active_count += 1;
-                log(&format!(
-                    "skipped {label} ({why}): {}",
-                    pending.path.display()
-                ));
-                continue;
-            }
-            ArtifactProtection::Active(why) => Some(why),
-        };
+        let protection =
+            match artifact_protection(&pending, occupied_scopes.as_ref(), flows, config.now_ns) {
+                ArtifactProtection::Clear => None,
+                ArtifactProtection::Unverifiable(why) => {
+                    result.targets_skipped_active_count += 1;
+                    log(&format!(
+                        "skipped {label} ({why}): {}",
+                        pending.path.display()
+                    ));
+                    continue;
+                }
+                ArtifactProtection::Active(why) => Some(why),
+            };
         if let Some(why) = protection {
             if emergency_armed && pending.kind == BuildArtifactKind::CargoTarget {
                 if result.target_candidates.len() < CANDIDATES_MAX {
@@ -1606,17 +1650,17 @@ fn find_merged_clean_worktrees(
     git_bin: Option<&Path>,
     pending_artifacts: &[PendingArtifact],
     worktree_map: &HashMap<NonRootAbsPath, GitWorktree>,
-    active_flows: &ActiveLuneFlows,
-    busy_scopes: Option<&HashSet<NonRootAbsPath>>,
+    flows: &LuneFlows,
+    occupied_scopes: Option<&HashMap<NonRootAbsPath, Occupancy>>,
 ) -> HashMap<NonRootAbsPath, (String, String)> {
     assert!(pending_artifacts.len() <= CANDIDATES_MAX);
     let Some(git_path) = git_bin else {
         return HashMap::new();
     };
-    let Some(busy_set) = busy_scopes else {
+    let Some(occupied) = occupied_scopes else {
         return HashMap::new();
     };
-    if matches!(active_flows, ActiveLuneFlows::ProbeFailed(_)) {
+    if matches!(flows, LuneFlows::ProbeFailed(_)) {
         return HashMap::new();
     }
 
@@ -1624,20 +1668,18 @@ fn find_merged_clean_worktrees(
     let mut seen_wts: HashSet<NonRootAbsPath> = HashSet::new();
     for artifact in pending_artifacts {
         if let Some(wt_path) = &artifact.worktree
-            && !busy_set.contains(wt_path)
+            && occupied.get(wt_path) != Some(&Occupancy::Busy)
             && seen_wts.insert(wt_path.clone())
         {
             let canon_wt = fs::canonicalize(wt_path.as_path()).ok();
             let canon_artifact = fs::canonicalize(artifact.path.as_path()).ok();
-            if matches!(
-                active_flows.protection_for(
-                    wt_path,
-                    canon_wt.as_deref(),
-                    Some(&artifact.path),
-                    canon_artifact.as_deref(),
-                ),
-                LuneProtection::Clear
-            ) {
+            let flow = flows.protection_for(
+                wt_path,
+                canon_wt.as_deref(),
+                Some(&artifact.path),
+                canon_artifact.as_deref(),
+            );
+            if flow.is_clear() {
                 candidate_wts.push(wt_path.clone());
             }
         }

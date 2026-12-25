@@ -99,6 +99,8 @@ pub const GIT_BRANCHES_PER_REPO_MAX: usize = 4096;
 pub const PROC_PIDS_MAX: usize = 100_000;
 pub const PROC_FDS_PER_PID_MAX: usize = 16_384;
 pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
+pub const PS_STREAM_LINES_MAX: u64 = 100_000;
+pub const PROCESS_ARGV_BYTES_MAX: u64 = 65_536;
 
 // Wall-clock deadlines (seconds). TOTAL_RUN_TIMEOUT_SECONDS fits inside
 // Linux's 1h systemd TimeoutStartSec; overlapping 5-minute runs contend on
@@ -175,6 +177,8 @@ const _: () = assert!(PROC_FDS_PER_PID_MAX > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS < USER_PHASE_TIMEOUT_SECONDS);
 const _: () = assert!(LSOF_STREAM_LINES_MAX > 0);
+const _: () = assert!(PS_STREAM_LINES_MAX > 0);
+const _: () = assert!(PROCESS_ARGV_BYTES_MAX > 0);
 const _: () = assert!(AGE_DAYS_MAX > 0);
 const _: () = assert!(AGE_HOURS_MAX == AGE_DAYS_MAX * 24);
 const _: () = assert!(NOTIFY_FREED_BYTES_MIN > 0);
