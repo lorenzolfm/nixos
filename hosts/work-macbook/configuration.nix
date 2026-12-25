@@ -10,6 +10,7 @@
     # Switches from Ghostty and from lune panes took App Management from each
     # other on every rebuild; these two keep both granted.
     ../darwin/app-management.nix
+    ./ships.nix
   ];
 
   lune.signed = true;
