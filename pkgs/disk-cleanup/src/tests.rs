@@ -3922,21 +3922,30 @@ fn macos_process_arguments_are_parsed_whole_or_not_at_all() {
     };
     let argv = |args: &[&str]| Some(args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>());
 
-    // The environment follows the arguments, and must not pass for more of them.
+    // The path takes up a multiple of 8 bytes, with at least one NUL. The environment follows
+    // the arguments, and must not pass for more of them.
     assert_eq!(
-        value(2, "/bin/zsh\0\0\0\0-zsh\0-il\0HOME=/Users/l\0"),
+        value(2, "/bin/zsh\0\0\0\0\0\0\0\0-zsh\0-il\0HOME=/Users/l\0"),
         argv(&["-zsh", "-il"])
     );
     assert_eq!(
         value(3, "/bin/sh\0sh\0\0two words\0"),
         argv(&["sh", "", "two words"])
     );
+    // An empty first argument isn't padding. Skipped, it would make this a shell at its prompt.
+    assert_eq!(
+        value(1, "/bin/cat\0\0\0\0\0\0\0\0\0SHELL=/bin/zsh\0"),
+        argv(&[""])
+    );
     // Fewer arguments than announced could turn `zsh script` into a shell at its prompt.
-    assert_eq!(value(2, "/bin/zsh\0\0zsh\0"), None);
-    assert_eq!(value(2, "/bin/zsh\0\0zsh\0scri"), None);
-    assert_eq!(value(1, "/bin/zsh"), None);
-    assert_eq!(value(1, "/bin/zsh\0\0"), None);
-    assert_eq!(value(-1, "/bin/zsh\0\0zsh\0"), None);
+    assert_eq!(value(2, "/bin/sh\0sh\0"), None);
+    assert_eq!(value(2, "/bin/sh\0sh\0scri"), None);
+    assert_eq!(value(1, "/bin/sh"), None);
+    assert_eq!(value(1, "/bin/sh\0"), None);
+    assert_eq!(value(1, "/bin/zsh\0"), None);
+    assert_eq!(value(-1, "/bin/sh\0sh\0"), None);
+    // Arguments that start anywhere else can't be told from the path.
+    assert_eq!(value(1, "/bin/zsh\0zsh\0\0\0\0zsh\0"), None);
     assert_eq!(parse_procargs2(b"\x01"), None);
 }
 

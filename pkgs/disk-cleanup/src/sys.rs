@@ -2411,8 +2411,8 @@ fn read_parent_pid(pid: libc::pid_t) -> io::Result<Option<u32>> {
     Ok(Some(unsafe { info.assume_init() }.pbsi_ppid))
 }
 
-/// The most that `KERN_PROCARGS2` returns. With a smaller buffer it leaves out the start of
-/// the arguments, not the end.
+/// The most that `KERN_PROCARGS2` returns. It leaves out the start of a longer value, not the
+/// end.
 #[cfg(target_os = "macos")]
 fn args_bytes_max() -> io::Result<usize> {
     let mut bytes = [0_u8; size_of::<libc::c_int>()];
@@ -2423,11 +2423,16 @@ fn args_bytes_max() -> io::Result<usize> {
     usize::try_from(libc::c_int::from_ne_bytes(bytes)).map_err(io::Error::other)
 }
 
-/// Read a process's arguments, or `None` if it exited or belongs to another user.
+/// Read a process's arguments, or `None` if it exited, belongs to another user or has too long
+/// a value to read whole.
 #[cfg(target_os = "macos")]
 fn read_argv(pid: libc::pid_t, buffer: &mut [u8]) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let len = sysctl_read(&mut mib, buffer).ok()?;
+    // A value that fills the buffer may have lost its start, which holds the arguments.
+    if len == buffer.len() {
+        return None;
+    }
     parse_procargs2(buffer.get(..len)?)
 }
 
@@ -2457,15 +2462,24 @@ fn sysctl_read(mib: &mut [libc::c_int], buffer: &mut [u8]) -> io::Result<usize> 
 
 /// Parse a `KERN_PROCARGS2` value: the number of arguments, the executable's path, NULs up to
 /// an aligned address, the arguments and the environment, each ending in a NUL.
+///
+/// Nothing separates the arguments from the environment but their number, so they have to be
+/// read from where they start. Skipping all the NULs after the path would skip an empty first
+/// argument too, and make a variable such as `SHELL=/bin/zsh` the last one.
 #[cfg(any(target_os = "macos", test))]
 pub fn parse_procargs2(value: &[u8]) -> Option<Vec<String>> {
+    /// The size of a pointer, which the kernel aligns the arguments to.
+    const ARGS_ALIGNMENT_BYTES: usize = 8;
+
     let (args_count, strings) = value.split_first_chunk::<{ size_of::<libc::c_int>() }>()?;
     let args_count = usize::try_from(libc::c_int::from_ne_bytes(*args_count)).ok()?;
     let path_end = strings.iter().position(|&byte| byte == 0)?;
-    let padded = strings.get(path_end..)?;
-    let args_start = padded.iter().position(|&byte| byte != 0)?;
-    let argv = padded
-        .get(args_start..)?
+    let args_start = (path_end + 1).next_multiple_of(ARGS_ALIGNMENT_BYTES);
+    let (path, args) = strings.split_at_checked(args_start)?;
+    if path.iter().skip(path_end).any(|&byte| byte != 0) {
+        return None;
+    }
+    let argv = args
         .split_inclusive(|&byte| byte == 0)
         .take(args_count)
         .map(|arg| {
