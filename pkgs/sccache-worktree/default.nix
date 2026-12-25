@@ -18,6 +18,7 @@
   gnugrep,
   sccache,
   writeShellApplication,
+  cacheSize ? "40G",
 }:
 writeShellApplication {
   name = "sccache";
@@ -26,7 +27,7 @@ writeShellApplication {
 
     # Every entry of a 20G cache was used in the last 12 hours, so nothing
     # outlived a night (2026-12-20).
-    export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-40G}"
+    export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-${cacheSize}}"
     # Without this, sccache exits with an error under CARGO_INCREMENTAL=1.
     export SCCACHE_ALLOW_INCREMENTAL=1
     # Not unset, as the server would fall back to its own: those of whichever
