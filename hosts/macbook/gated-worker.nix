@@ -46,7 +46,7 @@ pkgs.writeShellApplication {
     host=''${server#http://}
     tailnet() {
       local addresses source peer interface
-      addresses=$(timeout 5 ${pkgs.lib.getExe tailscale} status --json |
+      addresses=$(timeout 20 ${pkgs.lib.getExe tailscale} status --json |
         jq -er --arg name "''${host%:*}." '
           def ipv4:
             .TailscaleIPs[] | select(startswith("100.")) |
@@ -82,8 +82,9 @@ pkgs.writeShellApplication {
     }
     trap 'stop "received a signal"' TERM INT
     log "started"
-    # A busy Mac can miss the 5-second limit on one lookup, and stopping kills
-    # the running job. The worker's sockets stay bound to the old path meanwhile.
+    # A busy Mac can miss the 20-second limit on one lookup, and stopping kills
+    # the running job. With 5 seconds, five in a row missed it (2026-12-25).
+    # The worker's sockets stay bound to the old path meanwhile.
     misses=0 max_misses=5
     while kill -0 "$pid" 2>/dev/null; do
       sleep "$interval"
