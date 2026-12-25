@@ -29,7 +29,7 @@ use crate::scan::{
 };
 use crate::sys::{
     self, CargoTargetLocks, ExecutionPrivilege, NonRootPasswdEntry, Occupancy, OpenedRmtreeDir,
-    UnlinkStaleLinkOutcome,
+    ProcessTable, UnlinkStaleLinkOutcome,
 };
 use crate::testdb;
 use crate::types::{
@@ -109,6 +109,7 @@ pub struct UserPhaseConfig<'a> {
     pub mode: CleanupMode,
     pub now_ns: TimestampNs,
     pub deadline: Instant,
+    pub processes: &'a dyn ProcessTable,
 }
 
 /// Verified pre-delete cutoff for stale Nix `result*` symlinks (`result_mtime_max_ns <= now_ns`).
@@ -676,7 +677,7 @@ pub fn run_user_phase_in_process(
         result_age: config.result_age,
         strategy: config.strategy,
     };
-    let scan = scan_projects(config.projects_dir, &scan_config);
+    let scan = scan_projects(config.projects_dir, &scan_config, config.processes);
     let profiles = user_nix_profiles(user_name, user_home);
 
     match config.mode {
@@ -699,6 +700,7 @@ pub fn run_user_phase_in_process(
                 config.strategy,
                 cutoffs,
                 config.deadline,
+                config.processes,
             )
         }
     }
@@ -941,6 +943,7 @@ pub fn apply_user_cleanup(
     strategy: CleanupStrategy,
     cutoffs: UserCleanupCutoffs,
     deadline: Instant,
+    processes: &dyn ProcessTable,
 ) -> UserPhaseStats {
     assert!(scan.stale_results.len() <= CANDIDATES_MAX);
     assert!(scan.target_candidates.len() <= CANDIDATES_MAX);
@@ -1131,6 +1134,7 @@ pub fn apply_user_cleanup(
                     &candidate.reason,
                     git_bin.as_deref(),
                     cutoffs,
+                    processes,
                     &mut stats,
                 ) else {
                     continue;
@@ -1195,6 +1199,7 @@ pub fn apply_user_cleanup(
                     &candidate.reason,
                     git_bin.as_deref(),
                     cutoffs,
+                    processes,
                     &mut stats,
                 ) else {
                     continue;
@@ -1320,6 +1325,7 @@ fn recheck_candidate_eligibility(
     reason: &CleanupReason,
     git_bin: Option<&std::path::Path>,
     cutoffs: UserCleanupCutoffs,
+    processes: &dyn ProcessTable,
     stats: &mut UserPhaseStats,
 ) -> Option<String> {
     let label = kind.label();
@@ -1332,7 +1338,7 @@ fn recheck_candidate_eligibility(
     }
 
     // Always re-verify active processes (open editor/shell) right before deletion.
-    let occupancy = match sys::dir_occupancy(scope_dir) {
+    let occupancy = match sys::dir_occupancy(processes, scope_dir) {
         Ok(occupancy @ (Occupancy::Empty | Occupancy::Idle)) => occupancy,
         Ok(Occupancy::Busy) => {
             stats.targets_skipped_active_count += 1;
@@ -1490,6 +1496,7 @@ pub fn clean_nix_tmp_dirs(
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
     prior_simulated_freed_bytes: u64,
+    processes: &dyn ProcessTable,
 ) -> TmpCleanupStats {
     let pressure_mode = matches!(strategy, CleanupStrategy::Pressure { .. });
     let cutoffs = TmpCleanupCutoffs::new(now_ns, tmp_age, mutants_tmp_age, pressure_mode);
@@ -1500,6 +1507,7 @@ pub fn clean_nix_tmp_dirs(
         pressure_mode,
         now_ns,
         owner_filter_uid,
+        processes,
     );
     let mut stats = TmpCleanupStats {
         dirs_removed: RemovedBatch::None,
@@ -1519,6 +1527,7 @@ pub fn clean_nix_tmp_dirs(
         now_ns,
         owner_filter_uid,
         prior_simulated_freed_bytes,
+        processes,
         &mut stats,
     );
 
@@ -1549,6 +1558,7 @@ pub fn remove_stale_tmp_dirs(
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
     prior_simulated_freed_bytes: u64,
+    processes: &dyn ProcessTable,
     stats: &mut TmpCleanupStats,
 ) {
     assert!(stale_dirs.len() <= CANDIDATES_MAX);
@@ -1658,7 +1668,7 @@ pub fn remove_stale_tmp_dirs(
                     continue;
                 }
             }
-            TmpDirKind::Mutants => match sys::is_dir_occupied(entry_path) {
+            TmpDirKind::Mutants => match sys::is_dir_occupied(processes, entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;
@@ -1741,7 +1751,7 @@ pub fn remove_stale_tmp_dirs(
         }
 
         if candidate.kind == TmpDirKind::Mutants {
-            match sys::is_dir_occupied(entry_path) {
+            match sys::is_dir_occupied(processes, entry_path) {
                 Ok(false) => {}
                 Ok(true) => {
                     stats.dirs_skipped_active_count += 1;

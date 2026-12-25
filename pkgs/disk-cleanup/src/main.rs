@@ -45,7 +45,7 @@ use crate::constants::{
     HIGH_USAGE_THRESHOLD_PERCENT, NIX_GC_TIMEOUT_SECONDS, TOTAL_RUN_TIMEOUT_SECONDS,
 };
 use crate::scan::{default_lock_path, is_free_space_target_met, stat_filesystem, worst_disk_usage};
-use crate::sys::{AdvisoryLock, ExecutionPrivilege};
+use crate::sys::{AdvisoryLock, ExecutionPrivilege, LiveProcesses};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupMode, CleanupStrategy, EmergencyFloor,
     RunErrorSeverity, SafeProjectsDir, TargetAgePolicy, TimestampNs,
@@ -201,6 +201,7 @@ fn run_user_phase_entrypoint(
         mode: args.mode,
         now_ns: args.now_ns,
         deadline,
+        processes: &LiveProcesses,
     };
     let stats =
         run_user_phase_in_process(privilege.target_name(), privilege.target_home(), &config);
@@ -336,6 +337,7 @@ fn run_cleanup_orchestrator(
         mode: args.mode,
         now_ns,
         deadline,
+        processes: &LiveProcesses,
     };
     let user_stats = run_user_phase(privilege, &user_phase_config);
 
@@ -401,6 +403,7 @@ fn run_cleanup_orchestrator(
             now_ns,
             owner_filter_uid,
             prior_simulated_freed_bytes,
+            &LiveProcesses,
         )
     } else {
         TmpCleanupStats::default()

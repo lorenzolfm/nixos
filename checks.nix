@@ -322,6 +322,10 @@ in
         test "$(grep -c 'tailnet lookup failed' log)" -eq 0
       '';
 
+    # Its build runs its tests. CI also builds this one on macOS, where the
+    # package reads the processes in another way.
+    disk-cleanup = pkgs.callPackage ./pkgs/disk-cleanup {};
+
     sccache-worktree = import ./pkgs/sccache-worktree/test.nix {inherit pkgs gate;};
 
     strip-ai-attribution = import ./pkgs/strip-ai-attribution/test.nix {inherit pkgs gate;};

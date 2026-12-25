@@ -1,11 +1,13 @@
 //! Unit tests for disk-cleanup core safety invariants, scanners, IPC, and subprocess bounds.
 
+use std::collections::HashSet;
 use std::ffi::{CString, OsString};
 use std::fs;
+use std::io;
 use std::num::{NonZeroI32, NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -39,8 +41,9 @@ use crate::scan::{
     probe_cargo_target_locks, scan_projects, scan_projects_with_flows, scan_stale_nix_tmp_dirs,
 };
 use crate::sys::{
-    self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, NonRootPasswdEntry,
-    Occupancy, OpenedRmtreeDir, ProcessRow, RmtreeError, UnsafeReason, parse_ps_row, safe_rmtree,
+    self, AdvisoryLock, CargoTargetLocks, ExecutionPrivilege, FilesystemStat, LiveProcesses,
+    NonRootPasswdEntry, Occupancy, OpenedRmtreeDir, ProcessRow, ProcessSnapshot, ProcessTable,
+    RmtreeError, UnsafeReason, mark_matching_targets, parse_procargs2, safe_rmtree,
     safe_rmtree_with_batch_max,
 };
 use crate::testdb::{parse_test_database_name, posix_cksum};
@@ -54,6 +57,73 @@ use crate::types::{
 const DEFAULT_AGE_STRATEGY: CleanupStrategy = CleanupStrategy::AgeBased {
     target_age: AgeDurationNs::DEFAULT_TARGET,
 };
+
+/// One process of a `FakeProcesses`.
+#[derive(Debug)]
+struct FakeProcess {
+    row: ProcessRow,
+    cwd: PathBuf,
+    open_file: Option<PathBuf>,
+}
+
+/// The only processes a test's cleanup sees, whatever runs on the machine that tests it.
+#[derive(Debug)]
+struct FakeProcesses(Vec<FakeProcess>);
+
+const NO_PROCESSES: FakeProcesses = FakeProcesses(Vec::new());
+
+impl FakeProcesses {
+    /// Add a process running `command` in `cwd`, started by the PID `parent_pid`.
+    fn with(mut self, pid: u32, parent_pid: u32, command: &str, cwd: &Path) -> Self {
+        self.0.push(FakeProcess {
+            row: process_row(pid, parent_pid, command),
+            cwd: cwd.to_path_buf(),
+            open_file: None,
+        });
+        self
+    }
+
+    /// Have the process added last hold `path` open.
+    fn holding(mut self, path: &Path) -> Self {
+        self.0.last_mut().expect("a process to hold it").open_file = Some(path.to_path_buf());
+        self
+    }
+}
+
+impl ProcessTable for FakeProcesses {
+    fn snapshot(&self, targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
+        let mut snapshot = ProcessSnapshot::default();
+        for process in &self.0 {
+            let mut indices = HashSet::new();
+            mark_matching_targets(&process.cwd, targets, &mut indices);
+            snapshot.cwds.insert(process.row.pid, indices);
+            if let Some(path) = &process.open_file {
+                mark_matching_targets(path, targets, &mut snapshot.open);
+            }
+            snapshot.processes.push(process.row.clone());
+        }
+        Ok(snapshot)
+    }
+}
+
+/// A machine whose processes can't be inspected, as when `lsof` times out.
+#[derive(Debug)]
+struct UnreadableProcesses;
+
+impl ProcessTable for UnreadableProcesses {
+    fn snapshot(&self, _targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
+        Err(io::Error::other("processes unreadable"))
+    }
+}
+
+/// A process whose arguments are the words of `command`.
+fn process_row(pid: u32, parent_pid: u32, command: &str) -> ProcessRow {
+    ProcessRow {
+        pid,
+        parent_pid,
+        argv: command.split_whitespace().map(str::to_owned).collect(),
+    }
+}
 
 static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -290,6 +360,7 @@ fn stale_nix_result_symlink_safety() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
 
@@ -329,6 +400,7 @@ fn rust_target_cleanup_order_recency_and_markers() {
             result_age: AgeDurationNs::DEFAULT_RESULT,
             strategy: DEFAULT_AGE_STRATEGY,
         },
+        &NO_PROCESSES,
     );
     let candidate_paths: Vec<NonRootAbsPath> = scan
         .target_candidates
@@ -348,6 +420,7 @@ fn rust_target_cleanup_order_recency_and_markers() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert_eq!(stats.targets_removed.count(), 2);
@@ -415,6 +488,7 @@ fn rust_target_holds_and_skips_active_cargo_lock() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert_eq!(stats.targets_removed, RemovedBatch::None);
@@ -518,6 +592,7 @@ fn tmp_nix_cleanup_handles_readonly_age_and_active_pid() {
         fx.now_ns,
         None,
         0,
+        &NO_PROCESSES,
     );
     assert_eq!(stats.dirs_removed.count(), 1);
     assert_eq!(stats.dirs_skipped_active_count, 2);
@@ -578,6 +653,7 @@ fn dry_run_preserves_everything() {
         mode: CleanupMode::DryRun,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert_eq!(stats.mode, CleanupMode::DryRun);
@@ -618,6 +694,7 @@ fn skips_hidden_and_unreadable_directories() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert_eq!(stats.result_links_removed_count, 0);
@@ -750,6 +827,7 @@ fn safe_rmtree_unsafe_path_error_is_recorded_without_aborting_phase() {
         future_now,
         None,
         0,
+        &NO_PROCESSES,
         &mut stats,
     );
 
@@ -995,6 +1073,7 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
                     target_age: AgeDurationNs::try_from_ns(0).expect("0ns"),
                 },
             },
+            &NO_PROCESSES,
         );
         assert!(scan.target_candidates.is_empty());
         assert_eq!(scan.targets_skipped_recent_count, 0);
@@ -1029,6 +1108,7 @@ fn fail_closed_on_flock_and_mtime_errors_with_distinct_outcomes() {
             false,
             fx.now_ns,
             None,
+            &NO_PROCESSES,
         );
         assert!(tmp_scan.stale_dirs.is_empty());
         assert_eq!(tmp_scan.dirs_skipped_recent_count, 0);
@@ -1053,7 +1133,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         result_age: AgeDurationNs::DEFAULT_RESULT,
         strategy: DEFAULT_AGE_STRATEGY,
     };
-    let scan = scan_projects(&projects, &scan_config);
+    let scan = scan_projects(&projects, &scan_config, &NO_PROCESSES);
     assert_eq!(scan.stale_results.len(), 1);
     assert_eq!(scan.target_candidates.len(), 1);
 
@@ -1078,6 +1158,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         DEFAULT_AGE_STRATEGY,
         UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
+        &NO_PROCESSES,
     );
     assert_eq!(stats.result_links_removed_count, 0);
     assert_eq!(stats.targets_removed, RemovedBatch::None);
@@ -1104,6 +1185,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         false,
         fx.now_ns,
         None,
+        &NO_PROCESSES,
     );
     assert_eq!(tmp_scan.stale_dirs.len(), 1);
 
@@ -1128,6 +1210,7 @@ fn pocpou_skips_target_result_symlink_and_tmp_dir_modified_between_scan_and_dele
         fx.now_ns,
         None,
         0,
+        &NO_PROCESSES,
         &mut tmp_stats,
     );
     assert_eq!(tmp_stats.dirs_removed, RemovedBatch::None);
@@ -1770,6 +1853,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
             result_age: AgeDurationNs::DEFAULT_RESULT,
             strategy: DEFAULT_AGE_STRATEGY,
         },
+        &NO_PROCESSES,
     );
     assert!(scan.target_candidates.is_empty());
     assert_eq!(scan.targets_skipped_recent_count, 1);
@@ -1812,12 +1896,13 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     let aborted = apply_user_cleanup(
         &projects,
         projects.as_abs(),
-        &scan_projects(&projects, &scan_config),
+        &scan_projects(&projects, &scan_config, &NO_PROCESSES),
         &[],
         NixGcAgeDays::DEFAULT,
         DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
+        &NO_PROCESSES,
     );
     assert_eq!(aborted.targets_removed, RemovedBatch::None);
     assert_eq!(aborted.errors.len(), 1);
@@ -1831,7 +1916,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     assert!(!abort_target.as_path().exists());
     assert!(tombstone_path.is_dir());
 
-    let rescan = scan_projects(&projects, &scan_config);
+    let rescan = scan_projects(&projects, &scan_config, &NO_PROCESSES);
     assert!(rescan.target_candidates.is_empty());
     assert_eq!(rescan.target_tombstones.len(), 1);
     assert!(
@@ -1853,6 +1938,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
+        &NO_PROCESSES,
     );
     assert!(swept.errors.is_empty(), "{:?}", swept.errors);
     assert_eq!(swept.targets_removed.count(), 1);
@@ -1886,12 +1972,13 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
     let both = apply_user_cleanup(
         &projects,
         projects.as_abs(),
-        &scan_projects(&projects, &scan_config),
+        &scan_projects(&projects, &scan_config, &NO_PROCESSES),
         &[],
         NixGcAgeDays::DEFAULT,
         DEFAULT_AGE_STRATEGY,
         cutoffs,
         deadline,
+        &NO_PROCESSES,
     );
     assert!(both.errors.is_empty(), "{:?}", both.errors);
     assert_eq!(both.targets_removed.count(), 2);
@@ -1945,6 +2032,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         fx.now_ns,
         Some(other_uid),
         0,
+        &NO_PROCESSES,
         &mut tmp_stats,
     );
     assert!(
@@ -1973,6 +2061,7 @@ fn deep_cargo_layout_recency_tombstone_reclaim_and_vanished_entries() {
         DEFAULT_AGE_STRATEGY,
         UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
+        &NO_PROCESSES,
     );
     assert!(user_stats.errors.is_empty());
     assert_eq!(user_stats.result_links_removed_count, 0);
@@ -2287,13 +2376,7 @@ fn merged_worktree_cleaned_immediately_while_dirty_busy_and_default_preserved() 
         ],
     );
     let busy_target = populate_cargo_target(&wt_busy, one_hour_ago_ns);
-    let _busy_child = ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30"])
-            .current_dir(&wt_busy)
-            .spawn()
-            .expect("spawn busy child"),
-    );
+    let processes = NO_PROCESSES.with(100, 1, "sh -c build", &wt_busy);
 
     // 4. Branch deleted upstream (`[gone]`, not ancestor of main due to squash-merge), clean, idle => removed.
     let wt_gone = repo_container.join("wt-gone-upstream");
@@ -2361,6 +2444,7 @@ fn merged_worktree_cleaned_immediately_while_dirty_busy_and_default_preserved() 
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &processes,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert!(
@@ -2485,6 +2569,7 @@ fn node_modules_over_500k_entries_still_cleans_merged_worktree_target() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
 
@@ -2545,28 +2630,10 @@ fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
     set_mtime_ns(&held_file, four_hours_ago_ns);
     set_mtime_ns(&open_mutants, four_hours_ago_ns);
 
-    // Spawn a child process that keeps `held_file` open on fd 3 (and does NOT change cwd).
-    let open_script = format!("exec 3<'{}'; sleep 30", held_file.display());
-    let _holder = ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .args(["-c", &open_script])
-            .spawn()
-            .expect("spawn fd holder"),
-    );
-    // Wait briefly until the shell has opened fd 3.
-    let mut observed_busy = false;
-    let open_mutants_path = NonRootAbsPath::from_absolute(&open_mutants).expect("valid path");
-    for _ in 0..50 {
-        if sys::is_dir_occupied(&open_mutants_path).unwrap_or(false) {
-            observed_busy = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        observed_busy,
-        "child process should hold open fd inside open_mutants"
-    );
+    // Its `cwd` is elsewhere, so only the open file says that the directory is in use.
+    let processes = NO_PROCESSES
+        .with(100, 1, "cargo mutants", fx.root.as_path())
+        .holding(&held_file);
 
     // 5. Unrelated old directory => keep.
     let unrelated = tmp_dir.as_path().join("other-cache");
@@ -2583,6 +2650,7 @@ fn tmp_mutants_cleanup_respects_3h_age_and_open_files() {
         fx.now_ns,
         None,
         0,
+        &processes,
     );
 
     assert!(
@@ -2741,7 +2809,7 @@ fn git_clean_ignores_show_untracked_no_and_branch_tag_collision_and_head_toctou(
         result_age: AgeDurationNs::DEFAULT_RESULT,
         strategy: DEFAULT_AGE_STRATEGY,
     };
-    let scan = scan_projects(&projects, &scan_config);
+    let scan = scan_projects(&projects, &scan_config, &NO_PROCESSES);
 
     // Untracked worktree must NOT be in scan candidates despite `status.showUntrackedFiles = no`.
     assert!(
@@ -2779,6 +2847,7 @@ fn git_clean_ignores_show_untracked_no_and_branch_tag_collision_and_head_toctou(
         DEFAULT_AGE_STRATEGY,
         cutoffs,
         Instant::now() + Duration::from_secs(60),
+        &NO_PROCESSES,
     );
     assert!(
         stats.errors.is_empty(),
@@ -2875,6 +2944,7 @@ fn vite_deps_recent_file_and_nested_unmerged_git_repo_are_preserved() {
         mode: CleanupMode::Apply,
         now_ns: fx.now_ns,
         deadline: Instant::now() + Duration::from_secs(60),
+        processes: &NO_PROCESSES,
     };
     let stats = run_user_phase_in_process(&tester_user(), fx.root.as_abs(), &config);
     assert!(
@@ -3161,23 +3231,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
         six_hours_ago,
     );
 
-    let _shell = ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 30"])
-            .current_dir(&wt_open_shell)
-            .spawn()
-            .expect("spawn shell in worktree"),
-    );
-    let wt_open_shell_path = NonRootAbsPath::from_absolute(&wt_open_shell).expect("valid path");
-    let mut shell_observed = false;
-    for _ in 0..50 {
-        if sys::is_dir_occupied(&wt_open_shell_path).unwrap_or(false) {
-            shell_observed = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(shell_observed, "child shell should mark wt-open-shell busy");
+    let processes = NO_PROCESSES.with(100, 1, "bash scripts/dev", &wt_open_shell);
 
     let mut flow_states = std::collections::HashMap::new();
     flow_states.insert(
@@ -3199,6 +3253,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
             strategy: pressure_strategy,
         },
         &active_flows,
+        &processes,
     );
 
     let candidate_paths: Vec<&Path> = scan
@@ -3255,6 +3310,7 @@ fn pressure_mode_ranks_largest_lru_first_regardless_of_age_and_protects_flows_an
             strategy: pressure_strategy,
         },
         &LuneFlows::ProbeFailed("luned socket timeout".to_string()),
+        &processes,
     );
     assert!(
         failed_scan.target_candidates.is_empty(),
@@ -3335,6 +3391,7 @@ fn free_space_target_gib_and_simulation_trigger_and_stop_precisely() {
         fx.now_ns,
         None,
         0,
+        &NO_PROCESSES,
     );
     assert!(
         !fresh_mutants.exists(),
@@ -3397,6 +3454,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
             strategy: DEFAULT_AGE_STRATEGY,
         },
         &LuneFlows::ProbeFailed("luned unreachable".to_string()),
+        &NO_PROCESSES,
     );
     assert!(
         failed_probe_scan.target_candidates.is_empty(),
@@ -3424,6 +3482,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
             strategy: DEFAULT_AGE_STRATEGY,
         },
         &sub_flows,
+        &NO_PROCESSES,
     );
     assert!(
         sub_flow_scan.target_candidates.is_empty(),
@@ -3474,6 +3533,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         fx.now_ns,
         None,
         prior_enough,
+        &NO_PROCESSES,
     );
     assert_eq!(
         dry_tmp_stats.dirs_removed,
@@ -3490,6 +3550,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
             strategy: DEFAULT_AGE_STRATEGY,
         },
         &LuneFlows::NoDaemon,
+        &NO_PROCESSES,
     );
     assert_eq!(clean_scan.target_candidates.len(), 1);
     let expired_deadline = Instant::now()
@@ -3504,6 +3565,7 @@ fn review_regressions_lune_limit_fail_closed_simulation_and_deadline() {
         DEFAULT_AGE_STRATEGY,
         UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         expired_deadline,
+        &NO_PROCESSES,
     );
     assert!(expired_stats.has_phase_error);
     assert_eq!(expired_stats.targets_removed, RemovedBatch::None);
@@ -3635,6 +3697,7 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
                 strategy,
             },
             &flows,
+            &NO_PROCESSES,
         )
     };
 
@@ -3711,6 +3774,7 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
         pressure(met),
         UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
+        &NO_PROCESSES,
     );
     assert!(!idle_target.as_path().exists());
     assert!(
@@ -3733,6 +3797,7 @@ fn emergency_floor_deletes_active_targets_last_and_only_below_the_floor() {
         pressure(never_met),
         UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
         Instant::now() + Duration::from_secs(60),
+        &NO_PROCESSES,
     );
     drop(build_lock);
     assert!(
@@ -3797,67 +3862,205 @@ fn test_databases_worker_flags_are_validated() {
 
 #[test]
 fn only_lune_views_and_shells_at_their_prompt_are_idle() {
-    // Rows as `ps` prints them on the MacBook.
+    // Commands seen on the MacBook.
     let idle = [
-        "10 1 /nix/store/3h01-luned-0.3.0/bin/lune _ship --continued /Users/l/.local/state/lune/1",
-        "11 1 -/run/current-system/sw/bin/fish",
-        "12 1 -zsh",
-        "13 1 /bin/zsh -il",
+        (
+            10,
+            1,
+            "/nix/store/3h01-luned-0.3.0/bin/lune _ship --continued /Users/l/.local/state/lune/1",
+        ),
+        (11, 1, "-/run/current-system/sw/bin/fish"),
+        (12, 1, "-zsh"),
+        (13, 1, "/bin/zsh -il"),
         // A shell in a lune view: both only wait.
-        "14 1 lune",
-        "15 14 fish --login",
+        (14, 1, "lune"),
+        (15, 14, "fish --login"),
     ];
     let busy = [
-        "20 1 /nix/store/qw8q-bash-5.3p20/bin/bash /nix/store/hn5l-dev-clippy/bin/dev clippy",
-        "21 1 fish -c lune bridge",
-        "22 1 bash -s",
-        "23 1 postgres -D /Users/l/Projects/misc/palheiro/main/.postgres/data",
-        "24 1 git status",
-        "25 1 nvim src/main.rs",
+        (
+            20,
+            1,
+            "/nix/store/qw8q-bash-5.3p20/bin/bash /nix/store/hn5l-dev-clippy/bin/dev clippy",
+        ),
+        (21, 1, "fish -c lune bridge"),
+        (22, 1, "bash -s"),
+        (
+            23,
+            1,
+            "postgres -D /Users/l/Projects/misc/palheiro/main/.postgres/data",
+        ),
+        (24, 1, "git status"),
+        (25, 1, "nvim src/main.rs"),
         // A view and the shell in it wait for the build, wherever that runs.
-        "26 1 lune _ship --continued /Users/l/.local/state/lune/2",
-        "27 26 -zsh",
-        "28 27 cargo build",
-        // `ps` prints a process it can't read, or one that exited, without arguments.
-        "29 1",
+        (26, 1, "lune _ship --continued /Users/l/.local/state/lune/2"),
+        (27, 26, "-zsh"),
+        (28, 27, "cargo build"),
+        // A shell whose child exited or belongs to another user, so has no arguments to read.
+        (29, 1, "-zsh"),
+        (30, 29, ""),
     ];
     let processes: Vec<ProcessRow> = idle
-        .iter()
-        .chain(&busy)
-        .map(|line| parse_ps_row(line).expect("parse ps row"))
+        .into_iter()
+        .chain(busy)
+        .map(|(pid, parent_pid, command)| process_row(pid, parent_pid, command))
         .collect();
     let mut found: Vec<u32> = sys::idle_pids(&processes).into_iter().collect();
     found.sort_unstable();
     assert_eq!(found, vec![10, 11, 12, 13, 14, 15]);
 
-    assert_eq!(parse_ps_row("  PID  PPID ARGS"), None);
     // A parent loop, which PID reuse during the listing could make, must not hang.
-    let looped = ["1 2 cargo build", "2 1 -zsh"].map(|line| parse_ps_row(line).expect("row"));
+    let looped = [process_row(1, 2, "cargo build"), process_row(2, 1, "-zsh")];
     assert!(sys::idle_pids(&looped).is_empty());
 }
 
-/// A shell waiting at its prompt in `dir`, as a lune pane or terminal leaves one.
-fn spawn_idle_shell(dir: &Path) -> ChildGuard {
-    ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .stdin(std::process::Stdio::piped())
-            .current_dir(dir)
-            .spawn()
-            .expect("spawn idle shell"),
-    )
+#[test]
+fn macos_process_arguments_are_parsed_whole_or_not_at_all() {
+    let value = |args_count: i32, strings: &str| {
+        let mut bytes = args_count.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(strings.as_bytes());
+        parse_procargs2(&bytes)
+    };
+    let argv = |args: &[&str]| Some(args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>());
+
+    // The path takes up a multiple of 8 bytes, with at least one NUL. The environment follows
+    // the arguments, and must not pass for more of them.
+    assert_eq!(
+        value(2, "/bin/zsh\0\0\0\0\0\0\0\0-zsh\0-il\0HOME=/Users/l\0"),
+        argv(&["-zsh", "-il"])
+    );
+    assert_eq!(
+        value(3, "/bin/sh\0sh\0\0two words\0"),
+        argv(&["sh", "", "two words"])
+    );
+    // An empty first argument isn't padding. Skipped, it would make this a shell at its prompt.
+    assert_eq!(
+        value(1, "/bin/cat\0\0\0\0\0\0\0\0\0SHELL=/bin/zsh\0"),
+        argv(&[""])
+    );
+    // Fewer arguments than announced could turn `zsh script` into a shell at its prompt.
+    assert_eq!(value(2, "/bin/sh\0sh\0"), None);
+    assert_eq!(value(2, "/bin/sh\0sh\0scri"), None);
+    assert_eq!(value(1, "/bin/sh"), None);
+    assert_eq!(value(1, "/bin/sh\0"), None);
+    assert_eq!(value(1, "/bin/zsh\0"), None);
+    assert_eq!(value(-1, "/bin/sh\0sh\0"), None);
+    // Arguments that start anywhere else can't be told from the path.
+    assert_eq!(value(1, "/bin/zsh\0zsh\0\0\0\0zsh\0"), None);
+    assert_eq!(parse_procargs2(b"\x01"), None);
 }
 
-fn wait_for_occupancy(dir: &Path, expected: Occupancy) {
-    let dir = NonRootAbsPath::from_absolute(dir).expect("valid path");
+/// The cleanup's decisions are tested on `FakeProcesses`. This is the one unit test of what
+/// the program itself sees, on processes started here.
+#[test]
+fn live_processes_tell_idle_sessions_from_work() {
+    let fx = TestFixture::new("live-processes");
+    let make_dir = |name: &str| {
+        let dir = fx.root.join_relative(Path::new(name)).expect("join dir");
+        fs::create_dir_all(dir.as_path()).expect("mkdir");
+        dir
+    };
+    let empty = make_dir("empty");
+    let idle = make_dir("idle");
+    let working = make_dir("working");
+    let open_file = make_dir("open-file");
+    let held = fs::File::create(open_file.as_path().join("held")).expect("create held");
+
+    let spawn = |command: &mut std::process::Command| {
+        ChildGuard(
+            command
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn shell"),
+        )
+    };
+    let _sessions = [
+        spawn(std::process::Command::new("/bin/sh").current_dir(idle.as_path())),
+        // Its command runs elsewhere, as `dev` does while it builds in the Nix store. That one
+        // outlives the shell's kill, and ends when its input closes right after.
+        spawn(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "(cd / && exec cat); :"])
+                .current_dir(working.as_path()),
+        ),
+        spawn(
+            std::process::Command::new("/bin/sh")
+                .current_dir("/")
+                .stdout(held),
+        ),
+    ];
+
+    let dirs = [empty, idle, working, open_file];
+    let expected = [
+        Occupancy::Empty,
+        Occupancy::Idle,
+        Occupancy::Busy,
+        Occupancy::Busy,
+    ];
     let mut last = None;
     for _ in 0..50 {
-        last = sys::dir_occupancy(&dir).ok();
-        if last == Some(expected) {
+        let found = sys::inspect_occupancies(&LiveProcesses, &dirs).expect("inspect processes");
+        if found == expected {
             return;
         }
+        last = Some(found);
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("{} is {last:?}, expected {expected:?}", dir.display());
+    panic!("found {last:?}, expected {expected:?}");
+}
+
+#[test]
+fn unreadable_processes_keep_every_candidate() {
+    let fx = TestFixture::new("unreadable-processes");
+    let projects = fx.projects_dir();
+    let target = fx.make_cargo_project("app", 96.0, Some("CACHEDIR.TAG"), true);
+    let config = ProjectScanConfig {
+        now_ns: fx.now_ns,
+        result_age: AgeDurationNs::DEFAULT_RESULT,
+        strategy: DEFAULT_AGE_STRATEGY,
+    };
+    let no_flows = LuneFlows::Listed(std::collections::HashMap::new());
+
+    let blind = scan_projects_with_flows(&projects, &config, &no_flows, &UnreadableProcesses);
+    assert!(blind.target_candidates.is_empty());
+    assert_eq!(blind.targets_skipped_active_count, 1);
+
+    // The check right before the delete has to see the processes too.
+    let seen = scan_projects_with_flows(&projects, &config, &no_flows, &NO_PROCESSES);
+    assert_eq!(seen.target_candidates.len(), 1);
+    let stats = apply_user_cleanup(
+        &projects,
+        projects.as_abs(),
+        &seen,
+        &[],
+        NixGcAgeDays::DEFAULT,
+        DEFAULT_AGE_STRATEGY,
+        UserCleanupCutoffs::new(fx.now_ns, AgeDurationNs::DEFAULT_RESULT),
+        Instant::now() + Duration::from_secs(60),
+        &UnreadableProcesses,
+    );
+    assert_eq!(stats.targets_removed, RemovedBatch::None);
+    assert_eq!(stats.targets_skipped_active_count, 1);
+    assert!(target.as_path().exists());
+
+    let tmp_dir = fx.root.join_relative(Path::new("tmp")).expect("join tmp");
+    let mutants = tmp_dir.as_path().join("cargo-mutants-old");
+    fs::create_dir_all(&mutants).expect("mkdir mutants");
+    set_mtime_ns(&mutants, fx.now_ns.as_i128() - 96 * 3600 * NANOS_PER_SECOND);
+    let tmp_stats = clean_nix_tmp_dirs(
+        &tmp_dir,
+        tmp_dir.as_abs(),
+        AgeDurationNs::DEFAULT_TMP,
+        AgeDurationNs::DEFAULT_MUTANTS_TMP,
+        DEFAULT_AGE_STRATEGY,
+        CleanupMode::Apply,
+        fx.now_ns,
+        None,
+        0,
+        &UnreadableProcesses,
+    );
+    assert_eq!(tmp_stats.dirs_removed, RemovedBatch::None);
+    assert_eq!(tmp_stats.dirs_skipped_active_count, 1);
+    assert!(mutants.exists());
 }
 
 #[test]
@@ -3876,40 +4079,18 @@ fn idle_sessions_protect_a_target_only_while_its_worktree_may_be_in_use() {
     let (merged_working, _) = make("merged-working", 48.0);
     let (merged_open_file, _) = make("merged-open-file", 48.0);
 
-    let mut sessions: Vec<ChildGuard> = [
-        &merged,
-        &stopped,
-        &no_flow_old,
-        &no_flow_recent,
-        &merged_open_file,
-    ]
-    .into_iter()
-    .map(|dir| spawn_idle_shell(dir))
-    .collect();
-    // A shell whose command runs elsewhere, as `dev` does while it builds in the Nix store.
-    sessions.push(ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .args(["-c", "(cd / && exec sleep 30); :"])
-            .current_dir(&merged_working)
-            .spawn()
-            .expect("spawn working shell"),
-    ));
-    // Only a `cwd` is idle: a process that also holds a file open there is using it.
-    let held = fs::File::create(merged_open_file.join("notes.txt")).expect("create notes.txt");
-    sessions.push(ChildGuard(
-        std::process::Command::new("/bin/sh")
-            .stdin(std::process::Stdio::piped())
-            .stdout(held)
-            .current_dir(&merged_open_file)
-            .spawn()
-            .expect("spawn shell with an open file"),
-    ));
-    for dir in [&merged, &stopped, &no_flow_old, &no_flow_recent] {
-        wait_for_occupancy(dir, Occupancy::Idle);
-    }
-    for dir in [&merged_working, &merged_open_file] {
-        wait_for_occupancy(dir, Occupancy::Busy);
-    }
+    let processes = NO_PROCESSES
+        .with(100, 1, "lune _ship --continued 1", &merged)
+        .with(101, 100, "-zsh", &merged)
+        .with(102, 1, "-zsh", &stopped)
+        .with(103, 1, "fish --login", &no_flow_old)
+        .with(104, 1, "bash", &no_flow_recent)
+        // A shell whose command runs elsewhere, as `dev` does while it builds in the Nix store.
+        .with(105, 1, "-zsh", &merged_working)
+        .with(106, 105, "nix build", Path::new("/"))
+        // Only a `cwd` is idle: a process that also holds a file open there is using it.
+        .with(107, 1, "-zsh", &merged_open_file)
+        .holding(&merged_open_file.join("notes.txt"));
 
     let mut list = String::from("flows: default\n");
     for (dir, badge) in [
@@ -3937,6 +4118,7 @@ fn idle_sessions_protect_a_target_only_while_its_worktree_may_be_in_use() {
                 },
             },
             flows,
+            &processes,
         );
         let mut paths: Vec<NonRootAbsPath> = scan
             .target_candidates
