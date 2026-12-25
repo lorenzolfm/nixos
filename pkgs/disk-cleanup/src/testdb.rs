@@ -30,7 +30,7 @@ use crate::git;
 use crate::lune::{self, LuneFlows, LuneProtection};
 use crate::process::{self, CommandOptions, StderrConfig, StdoutConfig};
 use crate::scan::dir_disk_usage;
-use crate::sys::{self, AdvisoryLock, OpenedRmtreeDir};
+use crate::sys::{self, AdvisoryLock, LiveProcesses, OpenedRmtreeDir};
 use crate::types::{
     AbsPath, BoundedErrors, CleanupMode, EntryName, NonRootAbsPath, RemovedBatch, SafeProjectsDir,
 };
@@ -259,7 +259,7 @@ fn judge(
             )));
         };
         // `dev test` compiles between making the database and connecting to it.
-        match sys::is_dir_occupied(&worktree) {
+        match sys::is_dir_occupied(&LiveProcesses, &worktree) {
             Ok(false) => {}
             Ok(true) => {
                 return Ok(Verdict::Keep(format!(

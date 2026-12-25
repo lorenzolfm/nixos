@@ -2003,13 +2003,32 @@ pub struct ProcessRow {
     pub argv: Vec<String>,
 }
 
-/// Which target directories, by index, the live processes are in.
-struct ProcessSnapshot {
+/// Which target directories, by index, the processes are in.
+#[derive(Debug, Default)]
+pub struct ProcessSnapshot {
     /// Targets some process has its `exe` or an open file in.
-    open: HashSet<usize>,
+    pub open: HashSet<usize>,
     /// Targets each process has its `cwd` in.
-    cwds: HashMap<u32, HashSet<usize>>,
-    processes: Vec<ProcessRow>,
+    pub cwds: HashMap<u32, HashSet<usize>>,
+    pub processes: Vec<ProcessRow>,
+}
+
+/// Where process inspection finds the processes. The program only has `LiveProcesses`; tests
+/// bring their own, so that they don't depend on what else runs or on what a build sandbox
+/// lets them see.
+pub trait ProcessTable: fmt::Debug {
+    /// Find which of `targets` the processes are in, leaving out the current process.
+    fn snapshot(&self, targets: &[PathBuf]) -> io::Result<ProcessSnapshot>;
+}
+
+/// The processes running on this machine.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveProcesses;
+
+impl ProcessTable for LiveProcesses {
+    fn snapshot(&self, targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
+        snapshot_processes(targets)
+    }
 }
 
 /// Whether a command is a `lune` view or a shell started to read commands at a prompt.
@@ -2060,20 +2079,23 @@ pub fn idle_pids(processes: &[ProcessRow]) -> HashSet<u32> {
 
 /// Return whether any other process currently has its `cwd`, `exe`, or an open
 /// file descriptor pointing to `dir` or any path beneath it.
-pub fn is_dir_occupied(dir: &NonRootAbsPath) -> io::Result<bool> {
-    Ok(dir_occupancy(dir)? != Occupancy::Empty)
+pub fn is_dir_occupied(table: &dyn ProcessTable, dir: &NonRootAbsPath) -> io::Result<bool> {
+    Ok(dir_occupancy(table, dir)? != Occupancy::Empty)
 }
 
-/// Inspect live processes and return what they say about `dir`.
-pub fn dir_occupancy(dir: &NonRootAbsPath) -> io::Result<Occupancy> {
-    let occupancies = inspect_occupancies(std::slice::from_ref(dir))?;
+/// Inspect the processes and return what they say about `dir`.
+pub fn dir_occupancy(table: &dyn ProcessTable, dir: &NonRootAbsPath) -> io::Result<Occupancy> {
+    let occupancies = inspect_occupancies(table, std::slice::from_ref(dir))?;
     Ok(*occupancies.first().expect("one occupancy per dir"))
 }
 
 /// Return indices into `dirs` that are currently referenced by another process
 /// (`cwd`, `exe`, or open `fd`).
-pub fn find_occupied_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<usize>> {
-    let occupancies = inspect_occupancies(dirs)?;
+pub fn find_occupied_directories(
+    table: &dyn ProcessTable,
+    dirs: &[NonRootAbsPath],
+) -> io::Result<HashSet<usize>> {
+    let occupancies = inspect_occupancies(table, dirs)?;
     Ok(occupancies
         .into_iter()
         .enumerate()
@@ -2082,12 +2104,15 @@ pub fn find_occupied_directories(dirs: &[NonRootAbsPath]) -> io::Result<HashSet<
         .collect())
 }
 
-/// Inspect live processes in one pass and return the occupancy of each of `dirs`, in order.
+/// Inspect the processes in one pass and return the occupancy of each of `dirs`, in order.
 ///
 /// Always skips the current process (`std::process::id()`) so descriptors opened
 /// by `disk-cleanup` itself do not self-trigger. Fails closed with `Err` if the
 /// OS process table cannot be inspected.
-pub fn inspect_occupancies(dirs: &[NonRootAbsPath]) -> io::Result<Vec<Occupancy>> {
+pub fn inspect_occupancies(
+    table: &dyn ProcessTable,
+    dirs: &[NonRootAbsPath],
+) -> io::Result<Vec<Occupancy>> {
     assert!(
         dirs.len() <= CANDIDATES_MAX,
         "dirs count {} exceeds CANDIDATES_MAX ({CANDIDATES_MAX})",
@@ -2108,7 +2133,7 @@ pub fn inspect_occupancies(dirs: &[NonRootAbsPath]) -> io::Result<Vec<Occupancy>
         }
     }
 
-    let snapshot = snapshot_processes(&targets)?;
+    let snapshot = table.snapshot(&targets)?;
     let idle = idle_pids(&snapshot.processes);
     let mut occupancies = vec![Occupancy::Empty; dirs.len()];
     for (pid, indices) in &snapshot.cwds {
@@ -2259,9 +2284,7 @@ fn read_process_row(pid: u32, pid_path: &Path) -> Option<ProcessRow> {
 
 #[cfg(target_os = "macos")]
 fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
-    use crate::constants::{
-        LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS, PS_STREAM_LINES_MAX, PS_TIMEOUT_SECONDS,
-    };
+    use crate::constants::{LSOF_STREAM_LINES_MAX, LSOF_TIMEOUT_SECONDS};
 
     assert!(!targets.is_empty(), "targets must be non-empty");
     assert!(targets.len() <= CANDIDATES_MAX);
@@ -2301,22 +2324,156 @@ fn snapshot_processes(targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
         },
     )?;
 
-    // After lsof, so that a process started in between counts against its parents. Unless
-    // the width is unlimited (`-ww`), a cut-off command line could hide a shell's script.
-    let mut processes: Vec<ProcessRow> = Vec::new();
-    stream_lines(
-        "/bin/ps",
-        &["-axww", "-o", "pid=,ppid=,args="],
-        PS_TIMEOUT_SECONDS,
-        PS_STREAM_LINES_MAX,
-        |line| processes.extend(parse_ps_row(line)),
-    )?;
-
+    // After lsof, so that a process started in between counts against its parents.
+    let processes = read_process_rows()?;
     Ok(ProcessSnapshot {
         open,
         cwds,
         processes,
     })
+}
+
+/// Read the parent and arguments of every process.
+///
+/// Asks the kernel instead of `ps`, which is setuid root: Nix lets no build on macOS run such
+/// a program, and the tests run in one. Only root can read the arguments of other users'
+/// processes this way. A process without arguments counts as working, never as idle.
+#[cfg(target_os = "macos")]
+fn read_process_rows() -> io::Result<Vec<ProcessRow>> {
+    let mut args_buffer = vec![0_u8; args_bytes_max()?];
+    let mut rows = Vec::new();
+    for pid in list_pids()? {
+        let Some(parent_pid) = read_parent_pid(pid)? else {
+            continue;
+        };
+        rows.push(ProcessRow {
+            pid: pid.cast_unsigned(),
+            parent_pid,
+            argv: read_argv(pid, &mut args_buffer).unwrap_or_default(),
+        });
+    }
+    Ok(rows)
+}
+
+#[cfg(target_os = "macos")]
+fn list_pids() -> io::Result<Vec<libc::pid_t>> {
+    use crate::constants::PROC_PIDS_MAX;
+
+    let mut pids: Vec<libc::pid_t> = vec![0; PROC_PIDS_MAX];
+    let buffer_bytes =
+        libc::c_int::try_from(size_of_val(pids.as_slice())).map_err(io::Error::other)?;
+    // SAFETY: `pids` is valid writable memory of `buffer_bytes` bytes.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), buffer_bytes) };
+    if count <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let count = usize::try_from(count).map_err(io::Error::other)?;
+    if count >= PROC_PIDS_MAX {
+        return Err(io::Error::other(format!(
+            "process list reached {PROC_PIDS_MAX} entries limit"
+        )));
+    }
+    pids.truncate(count);
+    Ok(pids)
+}
+
+/// Read a process's parent, or `None` if the process is gone. Any other failure is an error:
+/// without its parent, a command could run under a shell that looks idle.
+#[cfg(target_os = "macos")]
+fn read_parent_pid(pid: libc::pid_t) -> io::Result<Option<u32>> {
+    /// Include processes that exited but that their parent hasn't collected.
+    const WITH_ZOMBIES: u64 = 1;
+
+    let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+    let info_bytes =
+        libc::c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).map_err(io::Error::other)?;
+    // SAFETY: `info` is valid writable memory of `info_bytes` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            WITH_ZOMBIES,
+            info.as_mut_ptr().cast(),
+            info_bytes,
+        )
+    };
+    if written != info_bytes {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(io::Error::new(
+            err.kind(),
+            format!("parent of process {pid}: {err}"),
+        ));
+    }
+    // SAFETY: `proc_pidinfo` filled all of `info`.
+    Ok(Some(unsafe { info.assume_init() }.pbsi_ppid))
+}
+
+/// The most that `KERN_PROCARGS2` returns. With a smaller buffer it leaves out the start of
+/// the arguments, not the end.
+#[cfg(target_os = "macos")]
+fn args_bytes_max() -> io::Result<usize> {
+    let mut bytes = [0_u8; size_of::<libc::c_int>()];
+    let len = sysctl_read(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], &mut bytes)?;
+    if len != bytes.len() {
+        return Err(io::Error::other("kern.argmax is not an int"));
+    }
+    usize::try_from(libc::c_int::from_ne_bytes(bytes)).map_err(io::Error::other)
+}
+
+/// Read a process's arguments, or `None` if it exited or belongs to another user.
+#[cfg(target_os = "macos")]
+fn read_argv(pid: libc::pid_t, buffer: &mut [u8]) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let len = sysctl_read(&mut mib, buffer).ok()?;
+    parse_procargs2(buffer.get(..len)?)
+}
+
+/// Read a `sysctl` value into `buffer` and return its length.
+#[cfg(target_os = "macos")]
+fn sysctl_read(mib: &mut [libc::c_int], buffer: &mut [u8]) -> io::Result<usize> {
+    let mib_len = libc::c_uint::try_from(mib.len()).map_err(io::Error::other)?;
+    let mut len = buffer.len();
+    // SAFETY: `mib` holds `mib_len` integers, `buffer` is valid writable memory of `len`
+    // bytes, and no new value is set.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            buffer.as_mut_ptr().cast(),
+            &raw mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    assert!(len <= buffer.len());
+    Ok(len)
+}
+
+/// Parse a `KERN_PROCARGS2` value: the number of arguments, the executable's path, NULs up to
+/// an aligned address, the arguments and the environment, each ending in a NUL.
+#[cfg(any(target_os = "macos", test))]
+pub fn parse_procargs2(value: &[u8]) -> Option<Vec<String>> {
+    let (args_count, strings) = value.split_first_chunk::<{ size_of::<libc::c_int>() }>()?;
+    let args_count = usize::try_from(libc::c_int::from_ne_bytes(*args_count)).ok()?;
+    let path_end = strings.iter().position(|&byte| byte == 0)?;
+    let padded = strings.get(path_end..)?;
+    let args_start = padded.iter().position(|&byte| byte != 0)?;
+    let argv = padded
+        .get(args_start..)?
+        .split_inclusive(|&byte| byte == 0)
+        .take(args_count)
+        .map(|arg| {
+            arg.strip_suffix(b"\0")
+                .map(|text| String::from_utf8_lossy(text).into_owned())
+        })
+        .collect::<Option<Vec<String>>>()?;
+    (argv.len() == args_count).then_some(argv)
 }
 
 /// Run a system tool and pass each line of its output to `on_line`. Fails unless the tool
@@ -2369,20 +2526,6 @@ fn stream_lines(
     Ok(())
 }
 
-/// Parse a `ps -o pid=,ppid=,args=` row. `ps` joins arguments with spaces, so one that holds
-/// a space splits here. A bare shell has none to split.
-#[cfg(any(target_os = "macos", test))]
-pub fn parse_ps_row(line: &str) -> Option<ProcessRow> {
-    let mut fields = line.split_whitespace();
-    let pid = fields.next()?.parse::<u32>().ok()?;
-    let parent_pid = fields.next()?.parse::<u32>().ok()?;
-    Some(ProcessRow {
-        pid,
-        parent_pid,
-        argv: fields.map(str::to_owned).collect(),
-    })
-}
-
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn snapshot_processes(_targets: &[PathBuf]) -> io::Result<ProcessSnapshot> {
     Err(io::Error::new(
@@ -2407,8 +2550,9 @@ fn strip_deleted_suffix(raw: &OsStr) -> &Path {
     Path::new(OsStr::from_bytes(stripped))
 }
 
+/// Add the index of each target that `candidate` is or is inside of.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], matched: &mut HashSet<usize>) {
+pub fn mark_matching_targets(candidate: &Path, targets: &[PathBuf], matched: &mut HashSet<usize>) {
     assert!(matched.len() <= targets.len());
     for (index, dir) in targets.iter().enumerate() {
         if matched.contains(&index) {

@@ -22,7 +22,7 @@ use crate::constants::{
 use crate::git::{self, GitWorktree, RepoBranchState};
 use crate::lune::{self, ClearReason, LuneFlows, LuneProtection};
 use crate::process;
-use crate::sys::{self, CargoTargetLocks, FilesystemStat, Occupancy};
+use crate::sys::{self, CargoTargetLocks, FilesystemStat, Occupancy, ProcessTable};
 use crate::types::{
     AbsPath, AgeDurationNs, BoundedErrors, CleanupStrategy, DiskPercent, EntryName, MtimeCutoff,
     NonRootAbsPath, SafeProjectsDir, TargetFreeGib, ThresholdPercent, TimestampNs, UserName,
@@ -977,9 +977,10 @@ struct PendingArtifact {
 pub fn scan_projects(
     projects_dir: &SafeProjectsDir,
     config: &ProjectScanConfig,
+    processes: &dyn ProcessTable,
 ) -> ProjectScanResult {
     let flows = lune::query_flows();
-    scan_projects_with_flows(projects_dir, config, &flows)
+    scan_projects_with_flows(projects_dir, config, &flows, processes)
 }
 
 /// Same as `scan_projects` with an injected `LuneFlows` snapshot (for deterministic tests).
@@ -987,6 +988,7 @@ pub fn scan_projects_with_flows(
     projects_dir: &SafeProjectsDir,
     config: &ProjectScanConfig,
     flows: &LuneFlows,
+    processes: &dyn ProcessTable,
 ) -> ProjectScanResult {
     let mut result = ProjectScanResult::default();
     if !projects_dir.as_path().is_dir() {
@@ -1309,6 +1311,7 @@ pub fn scan_projects_with_flows(
         }
     }
     let occupied_scopes: Option<HashMap<NonRootAbsPath, Occupancy>> = match sys::inspect_occupancies(
+        processes,
         &unique_scopes,
     ) {
         Ok(occupancies) => Some(unique_scopes.into_iter().zip(occupancies).collect()),
@@ -1733,6 +1736,7 @@ pub fn scan_stale_nix_tmp_dirs(
     pressure_mode: bool,
     now_ns: TimestampNs,
     owner_filter_uid: Option<u32>,
+    processes: &dyn ProcessTable,
 ) -> TmpScanResult {
     let mut result = TmpScanResult::default();
     if !tmp_dir.as_path().is_dir() {
@@ -1835,7 +1839,7 @@ pub fn scan_stale_nix_tmp_dirs(
     }
 
     if !mutants_candidates.is_empty() {
-        match sys::find_occupied_directories(&mutants_candidates) {
+        match sys::find_occupied_directories(processes, &mutants_candidates) {
             Ok(occupied_indices) => {
                 for (index, entry_path) in mutants_candidates.into_iter().enumerate() {
                     if occupied_indices.contains(&index) {

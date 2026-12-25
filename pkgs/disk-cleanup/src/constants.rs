@@ -99,7 +99,6 @@ pub const GIT_BRANCHES_PER_REPO_MAX: usize = 4096;
 pub const PROC_PIDS_MAX: usize = 100_000;
 pub const PROC_FDS_PER_PID_MAX: usize = 16_384;
 pub const LSOF_STREAM_LINES_MAX: u64 = 2_000_000;
-pub const PS_STREAM_LINES_MAX: u64 = 100_000;
 pub const PROCESS_ARGV_BYTES_MAX: u64 = 65_536;
 
 // Wall-clock deadlines (seconds). TOTAL_RUN_TIMEOUT_SECONDS fits inside
@@ -119,7 +118,6 @@ pub const LUNE_COMMAND_TIMEOUT_SECONDS: u64 = 10;
 /// `lsof` lists every open file on the Mac. That normally takes 0.3 s, but has passed 15 s in
 /// real cleanups, and each timeout leaves a candidate in place just when space is short.
 pub const LSOF_TIMEOUT_SECONDS: u64 = 60;
-pub const PS_TIMEOUT_SECONDS: u64 = 60;
 pub const LUNE_FLOWS_MAX: usize = 4096;
 pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 pub const TARGET_FREE_GIB_MAX: u64 = 1_048_576; // 1 PiB
@@ -178,9 +176,6 @@ const _: () = assert!(PROC_FDS_PER_PID_MAX > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS > 0);
 const _: () = assert!(LSOF_TIMEOUT_SECONDS < USER_PHASE_TIMEOUT_SECONDS);
 const _: () = assert!(LSOF_STREAM_LINES_MAX > 0);
-const _: () = assert!(PS_TIMEOUT_SECONDS > 0);
-const _: () = assert!(PS_TIMEOUT_SECONDS < USER_PHASE_TIMEOUT_SECONDS);
-const _: () = assert!(PS_STREAM_LINES_MAX > 0);
 const _: () = assert!(PROCESS_ARGV_BYTES_MAX > 0);
 const _: () = assert!(AGE_DAYS_MAX > 0);
 const _: () = assert!(AGE_HOURS_MAX == AGE_DAYS_MAX * 24);
