@@ -2,6 +2,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }: {
   imports = [
@@ -38,6 +39,13 @@
     maxUsedPercent = config.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent - 2;
     emergencyFreeGib = 40;
   };
+
+  # Half the compiler cache of the other hosts, for the same reason: at 40G it
+  # helped keep this disk over the lease limit, and lune's iOS checks waited for
+  # hours (2026-12-25). Ahead of the one hosts/common installs.
+  environment.systemPackages = [
+    (lib.hiPrio (pkgs.callPackage ../../pkgs/sccache-worktree {cacheSize = "20G";}))
+  ];
 
   programs.ssh.extraConfig = ''
     Host nixos
