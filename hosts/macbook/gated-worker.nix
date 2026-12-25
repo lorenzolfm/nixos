@@ -83,7 +83,8 @@ pkgs.writeShellApplication {
     trap 'stop "received a signal"' TERM INT
     log "started"
     # A busy Mac can miss the 20-second limit on one lookup, and stopping kills
-    # the running job. At 5 seconds, five in a row missed it (2026-12-25). The worker's sockets stay bound to the old path meanwhile.
+    # the running job. With 5 seconds, five in a row missed it (2026-12-25).
+    # The worker's sockets stay bound to the old path meanwhile.
     misses=0 max_misses=5
     while kill -0 "$pid" 2>/dev/null; do
       sleep "$interval"
