@@ -43,9 +43,10 @@
     }
   '';
 
-  # Takes memory until only this many MiB are available, and keeps it.
+  # Takes memory until only this many MiB are available, tells systemd that it is
+  # done, and keeps it.
   fillMemory = pkgs.writeText "fill-memory.py" ''
-    import sys, time
+    import os, socket, sys, time
 
     def available_mib():
         with open("/proc/meminfo") as meminfo:
@@ -55,6 +56,9 @@
     held = []
     while available_mib() > int(sys.argv[1]):
         held.append(bytearray(b"x") * (16 * 1024 * 1024))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as systemd:
+        systemd.connect(os.environ["NOTIFY_SOCKET"])
+        systemd.send(b"READY=1")
     time.sleep(600)
   '';
 
@@ -209,7 +213,8 @@
             "tail -n 20 /srv/events.jsonl; journalctl -u garimpo-worker -n 40 --no-pager"
         ))
 
-    fill = "systemd-run --unit=fill ${python}/bin/python3 ${fillMemory}"
+    # Returns once the memory is taken, which can need 17 s on a CI runner.
+    fill = "systemd-run --unit=fill --service-type=notify ${python}/bin/python3 ${fillMemory}"
   '';
 
   boot = name: script:
@@ -287,8 +292,9 @@ in {
             jobs = queue(2)
             # After pressure, the worker waits a minute before it takes jobs.
             wait_for(f"two jobs before {what}", lambda: running() == jobs, 120)
-            started = time.monotonic()
             machine.succeed(start)
+            # The worker's own time, without what `start` took.
+            started = time.monotonic()
             wait_for(f"no jobs during {what}", lambda: running() == [])
             took = time.monotonic() - started
             print(f"{what} stopped every job in {took:.0f} s")
