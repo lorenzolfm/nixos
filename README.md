@@ -33,9 +33,9 @@ the linked entries, such as `~/.codex/auth.json`, never reach `home/`.
 ## Checks
 
 `nix fmt` formats everything, and `nix flake check` runs the gates in `checks.nix`. CI
-(`.github/workflows/check.yml`) also evaluates every host, lints with deadnix and statix, starts
-Neovim on the pinned plugins and runs gitleaks over the history. The flake sees only the files git
-tracks, so `git add` a new file before checking it.
+(`.github/workflows/check.yml`) also evaluates every host, lints with deadnix and statix, builds
+`pkgs/disk-cleanup` on macOS, starts Neovim on the pinned plugins and runs gitleaks over the
+history. The flake sees only the files git tracks, so `git add` a new file before checking it.
 
 Every Monday, `update-flake-lock.yml` opens a pull request for `flake.lock`, and `update.yml` one
 each for Neovim's plugins and the installed skills.
