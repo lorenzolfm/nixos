@@ -48,7 +48,7 @@
     rebase_attempts_max = 10
 
     [running_flows]
-    machine_max = 3
+    machine_max = 6
     project_max = 1
   '';
 
