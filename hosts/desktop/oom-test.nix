@@ -19,6 +19,13 @@
     cat /proc/self/oom_score_adj
     "$@"
   '';
+  # An agent isn't a bash script, so BASH_ENV must not change its own score.
+  agentProbe = pkgs.writeScript "agent-probe" ''
+    #!${pkgs.dash}/bin/dash
+    cat /proc/self/oom_score_adj
+    exec "$@"
+  '';
+  agents = ["claude" "codex" "agy" "pi"];
   buildTools = ["cargo" "cargo-nextest" "rustc" "cc" "c++" "gcc" "g++" "ld" "ld.bfd" "ld.gold"];
   launchers = ["rofi" "vicinae"];
   apps = ["ghostty" "nautilus" "librepods" "google-chrome" "google-chrome-stable"];
@@ -31,6 +38,11 @@
       })
       names);
   probes = probesFor (buildTools ++ launchers ++ apps ++ lune);
+  agentProbes = pkgs.linkFarm "agent-probes" (map (name: {
+      name = "bin/${name}";
+      path = agentProbe;
+    })
+    agents);
 in
   pkgs.testers.runNixOSTest {
     name = "desktop-oom";
@@ -49,7 +61,7 @@ in
         # Match the desktop's smaller per-user profile, without the build tools.
         packages = [(probesFor userApps)];
       };
-      environment.systemPackages = [probes];
+      environment.systemPackages = [probes agentProbes];
       systemd.packages = map (
         name:
           pkgs.writeTextDir "lib/systemd/user/${name}.service" ''
@@ -99,6 +111,18 @@ in
           assert mux_score == "0", tool
           assert tool_score == "800", tool
           assert child_score == "800", tool
+
+      # The cargo of a dev shell has no wrapper. It gets its score from the
+      # shell that the agent opens, and so does what it starts.
+      dev_cargo = "${probes}/bin/cargo ${report}"
+      for name in ${builtins.toJSON agents}:
+          for shell in ["bash -c", "bash -lc"]:
+              scores = agent(f"lune-mux {name} {shell} \"{dev_cargo}\"").split()
+              assert scores == ["0", "0", "800", "800"], (name, shell, scores)
+          # An app or luned must not keep that score if an agent starts it.
+          for command, score in [("nautilus", "200"), ("luned", "100")]:
+              scores = agent(f"{name} bash -c {command}").split()
+              assert scores == ["0", score], (name, command, scores)
 
       machine.wait_for_unit("nix-daemon.socket")
       out = agent("nix-build --no-out-link ${probe}")
