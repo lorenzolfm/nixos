@@ -55,11 +55,13 @@ in {
     # MemoryMax, 40 GiB, bound the memory.
     ownerBudgets = {
       # Leaves 8 threads and about 28 GB for what runs with nobody there, such
-      # as agents.
+      # as agents. Raised from 6 jobs on 2026-12-26: a typical job uses less than
+      # one core, so jobs queued for a slot while most of the 24 cores were free.
+      # Cores, memory and `pressure` still hold back what doesn't fit.
       away = {
         cores = 24;
         memoryMiB = 32 * 1024;
-        maxJobs = 6;
+        maxJobs = 10;
       };
       # Half the threads and two fifths of the memory: four jobs of the
       # expected size, with about 36 GB left for a browser, editors and local

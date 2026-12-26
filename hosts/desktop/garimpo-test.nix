@@ -244,16 +244,16 @@ in {
 
     with subtest("A desktop in use takes four jobs"):
         machine.send_key("a")
-        first = queue(8)
+        first = queue(12)
         wait_for("four jobs", lambda: running() == first[:4])
         machine.send_key("a")
         time.sleep(10)
         assert running() == first[:4], running()
         assert budget() == "present", budget()
 
-    with subtest("An idle desktop takes six"):
-        wait_for("six jobs", lambda: running() == first[:6], 180)
-        wait_for("six builds", lambda: builds() >= 6)
+    with subtest("An idle desktop takes ten"):
+        wait_for("ten jobs", lambda: running() == first[:10], 180)
+        wait_for("ten builds", lambda: builds() >= 10)
         assert budget() == "away", budget()
 
     with subtest("Low memory sheds one job, not all"):
@@ -262,9 +262,9 @@ in {
         machine.succeed("systemctl stop fill.service")
         time.sleep(20)
         released = events("released")
-        assert [event["job"] for event in released] == [first[5]], released
+        assert [event["job"] for event in released] == [first[9]], released
         assert released[0]["shed"] and "memory available" in released[0]["reason"], released
-        assert running() == first[:5], running()
+        assert running() == first[:9], running()
 
     with subtest("Using the desktop gives back what doesn't fit, and only that"):
         machine.send_key("a")
@@ -276,7 +276,7 @@ in {
         machine.succeed("su lorenzo -c 'garimpo-worker-ctl pause'")
         wait_for("no jobs", lambda: running() == [] and builds() == 0, 30)
         machine.succeed("su lorenzo -c 'garimpo-worker-ctl resume'")
-        wait_for("the last two jobs", lambda: running() == first[6:], 120)
+        wait_for("the last two jobs", lambda: running() == first[10:], 120)
 
     with subtest("Nobody logged in at the screen counts as away"):
         machine.send_key("a")
