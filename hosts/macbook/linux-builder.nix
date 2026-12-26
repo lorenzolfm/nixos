@@ -12,6 +12,17 @@
     maxJobs = 2;
     config = {
       imports = [../common/garimpo-cache.nix];
+      # A switch that changes the builder kills the VM without shutting it down.
+      # Paths copied just before that stayed registered as valid with their
+      # files empty, and every build that used one failed until it was deleted.
+      nix.settings.fsync-store-paths = true;
+      # QEMU's DNS server asks the Mac's default nameservers, which don't know
+      # the tailnet, so the cache's name never resolved. The VM does reach the
+      # tailnet through the Mac, so ask Tailscale's own resolver for its names.
+      services.dnsmasq = {
+        enable = true;
+        settings.server = ["/tail174781.ts.net/100.100.100.100"];
+      };
       virtualisation = {
         cores = 8;
         darwin-builder.memorySize = 10 * 1024;
