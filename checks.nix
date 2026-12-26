@@ -243,6 +243,8 @@ in
           [[ "''${GARIMPO_GATE_MODE:-lease}" == running ]] && (( $(wc -l < nearly-full) < 5 ))
           exit
         fi
+        # Stay open for more lookups than it takes to stop the worker.
+        if [[ -f busy ]]; then (( $(wc -l < busy) < 8 )); exit; fi
         # Stay open long enough to see a brief outage end.
         if [[ -f flaky ]]; then (( $(wc -l < flaky) < 8 )); exit; fi
         [[ -f lose-network || -f move ]]
@@ -253,6 +255,12 @@ in
           [[ "$*" == "status --json" ]]
           if [[ -f started && -f lose-network ]]; then exit 1; fi
           if [[ -f started && -f move ]]; then exec sed 's/100.64.0.2/100.64.0.9/' status.json; fi
+          # 124 is what `timeout` returns when it stops a lookup.
+          if [[ ! -f started && -f slow-start ]]; then
+            echo >> slow-start
+            (( $(wc -l < slow-start) > 2 )) || exit 124
+          fi
+          if [[ -f started && -f busy ]]; then echo >> busy; exit 124; fi
           if [[ -f started && -f flaky ]]; then
             echo >> flaky
             if (( $(wc -l < flaky) <= 4 )); then exit 1; fi
@@ -322,6 +330,21 @@ in
         test "$(wc -l < nearly-full)" -eq 5
         grep -q 'stopping: availability gate closed' log
         rm started stopped nearly-full log
+        # A lookup that takes too long says that the Mac is busy, not that the path is gone.
+        touch busy
+        launch
+        test -e stopped
+        test "$(wc -l < busy)" -ge 8
+        test "$(grep -c 'tailnet lookup timed out' log)" -eq "$(wc -l < busy)"
+        test "$(grep -c 'tailnet lookup failed' log)" -eq 0
+        grep -q 'stopping: availability gate closed' log
+        rm started stopped busy log
+        # The same before the start: it tries three times.
+        touch slow-start
+        launch
+        test -e stopped
+        test "$(wc -l < slow-start)" -eq 3
+        rm started stopped slow-start log
         touch lose-network
         launch
         test -e stopped
