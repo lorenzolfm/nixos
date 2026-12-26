@@ -8,6 +8,11 @@
   session = 100;
   app = 200;
   build = 800;
+
+  # Bash reads this before each command that an agent runs.
+  agentCommand = pkgs.writeText "agent-command-oom-score" ''
+    { echo ${toString build} > /proc/self/oom_score_adj; } 2> /dev/null || true
+  '';
 in {
   systemd = {
     services.nix-daemon.serviceConfig.OOMPolicy = "continue";
@@ -61,19 +66,21 @@ in {
         [[ -L "$path" ]] || continue
         target=$(readlink "$path")
         rm "$path"
-        makeWrapper "$target" "$path" --run "$adjust || true"
+        makeWrapper "$target" "$path" --run "$adjust || true" \
+          ''${keep_name:+--argv0 "$name"}
       done
     }
 
     # Apps started directly by Hyprland or Waybar inherit the session
     # score. Swappy and pavucontrol live in the per-user profile.
-    wrap_commands 'echo ${toString app} > /proc/self/oom_score_adj' \
+    wrap_commands 'unset BASH_ENV; echo ${toString app} > /proc/self/oom_score_adj' \
       rofi vicinae ghostty nautilus google-chrome google-chrome-stable \
       librepods swappy pavucontrol
 
     # A login scope already gives lune 0. Only lower the score when
     # starting it from an app such as a graphical terminal.
     wrap_commands '
+      unset BASH_ENV
       if (( $(</proc/self/oom_score_adj) > ${toString session} )); then
         echo ${toString session} > /proc/self/oom_score_adj
       fi' lune luned lune-mux
@@ -82,6 +89,13 @@ in {
     # sccache server may have been started outside this Cargo process tree.
     wrap_commands 'echo ${toString build} > /proc/self/oom_score_adj' \
       cargo cargo-nextest rustc cc c++ gcc g++ ld ld.bfd ld.gold
+
+    # A project's dev shell brings its own cargo, which skips the wrappers
+    # above. So everything that an agent runs starts with a build's score, and
+    # the agent keeps its own: losing it would stop a ship. The apps and lune
+    # unset BASH_ENV, so they don't pass it on when an agent starts them.
+    # lune resumes an agent by its command line, so that must stay the same.
+    keep_name=1 wrap_commands 'export BASH_ENV=${agentCommand}' claude codex agy pi
   '';
 
   # Nix forks a worker per connection. The sandbox hook runs in a child
