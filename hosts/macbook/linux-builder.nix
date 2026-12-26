@@ -4,18 +4,18 @@
 # and a configured one has to be built on aarch64-linux. This one is built by
 # that one. 8 of the Mac's 12 cores and 10 of its 24 GiB: lune's check is a
 # Rust build plus ~1,450 tests. Two jobs at once, so two rustc-heavy builds fit
-# in the memory. The disk stays at 20 GiB: the qcow2 image is made once, so a
-# new diskSize would only apply after deleting /var/lib/linux-builder/nixos.qcow2.
+# in the memory.
 {
   nix.linux-builder = {
     enable = true;
+    # Start from an empty disk each time. A disk that was kept broke builds after
+    # a switch replaced the builder: some files were empty, and Nix still had the
+    # old system's files on record, though they are in the old system's image and
+    # not on the disk. The disk is only a cache: the Mac keeps what the VM builds.
+    ephemeral = true;
     maxJobs = 2;
     config = {
       imports = [../common/garimpo-cache.nix];
-      # A switch that changes the builder kills the VM without shutting it down.
-      # Paths copied just before that stayed registered as valid with their
-      # files empty, and every build that used one failed until it was deleted.
-      nix.settings.fsync-store-paths = true;
       # QEMU's DNS server asks the Mac's default nameservers, which don't know
       # the tailnet, so the cache's name never resolved. The VM does reach the
       # tailnet through the Mac, so ask Tailscale's own resolver for its names.
