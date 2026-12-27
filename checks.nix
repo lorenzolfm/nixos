@@ -358,6 +358,43 @@ in
         test "$(grep -c 'tailnet lookup failed' log)" -eq 0
       '';
 
+    symbol-cache-limit = let
+      limit = import ./hosts/darwin/symbol-cache-limit.nix {
+        inherit pkgs;
+        cache = "cache";
+        maxKib = 1024;
+        killall = pkgs.writeShellScript "killall" ''
+          echo "$1" >> killed
+          exit 1
+        '';
+      };
+    in
+      gate "symbol-cache-limit" [pkgs.coreutils] ''
+        # No cache yet.
+        ${lib.getExe limit}
+        # Under the limit, whatever its apparent size, it stays.
+        mkdir cache
+        head -c 500K /dev/urandom > cache/data
+        truncate -s 5M cache/data
+        ${lib.getExe limit}
+        test -e cache/data
+        test ! -e killed
+        # Over it, the content goes and the folder stays, even with no daemon to stop.
+        head -c 2M /dev/urandom > cache/data
+        ${lib.getExe limit} > log
+        test -d cache
+        test -z "$(ls -A cache)"
+        test "$(cat killed)" = coresymbolicationd
+        grep -q 'emptied the debug symbol cache' log
+        # Never through a link.
+        mkdir other
+        head -c 2M /dev/urandom > other/data
+        rmdir cache
+        ln -s other cache
+        ${lib.getExe limit}
+        test -e other/data
+      '';
+
     # The same wrapper on the work Mac, where the server is the end of a tunnel.
     garimpo-gate-tunnel = let
       wrapper = import ./hosts/darwin/gated-worker.nix {

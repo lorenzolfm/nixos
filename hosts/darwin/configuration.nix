@@ -11,6 +11,7 @@
     ./disk-cleanup.nix
     ./display-arrangement.nix
     ./lune.nix
+    ./symbol-cache.nix
   ];
 
   system = {
