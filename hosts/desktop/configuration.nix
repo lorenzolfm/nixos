@@ -20,6 +20,7 @@
     ./signal.nix
     ./stitch.nix
     ./gaming.nix
+    ./work-mac-ci.nix
   ];
 
   nixpkgs.overlays = [
