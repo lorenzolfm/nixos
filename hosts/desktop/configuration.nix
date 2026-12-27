@@ -23,6 +23,17 @@
   ];
 
   nixpkgs.overlays = [
+    # gh asks the keyring before it reads the login in ~/.config/gh/hosts.yml.
+    # Until someone logs in the keyring is locked and can't show its prompt, so
+    # gh would hang, and with it the ships that lune-boot.nix starts.
+    (_: prev: {
+      gh = prev.symlinkJoin {
+        inherit (prev.gh) name meta;
+        paths = [prev.gh];
+        nativeBuildInputs = [prev.makeWrapper];
+        postBuild = "wrapProgram $out/bin/gh --set DBUS_SESSION_BUS_ADDRESS disabled:";
+      };
+    })
     (_final: prev: {
       librepods = prev.librepods.overrideAttrs (old: {
         patches =
