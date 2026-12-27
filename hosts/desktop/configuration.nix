@@ -40,10 +40,21 @@
 
   boot = {
     loader = {
-      systemd-boot.enable = true;
-      systemd-boot.configurationLimit = 5;
+      systemd-boot = {
+        enable = true;
+        configurationLimit = 5;
+        # The boot menu's editor can start a root shell (init=/bin/sh). That is
+        # past the disk's encryption once the TPM unlocks it.
+        editor = false;
+      };
       efi.canTouchEfiVariables = true;
     };
+
+    # Let the TPM unlock the root disk, so the desktop comes back by itself
+    # after a power cut. It does nothing until the TPM is enrolled by hand
+    # (systemd-cryptenroll), and boot asks for the passphrase whenever the TPM
+    # can't unlock.
+    initrd.luks.devices."luks-1bf36c22-8c79-4346-893b-4c73873f9136".crypttabExtraOpts = ["tpm2-device=auto"];
 
     # /tmp lives on the root disk, and systemd only ages it out after 10 days;
     # nix-shell and Claude Code temp dirs piled up to 111G inside that window.
