@@ -12,6 +12,7 @@
     ./garimpo.nix
     ./oom.nix
     ./rebuild-drift.nix
+    ./secure-boot.nix
     ./scb-repo.nix
     ./numes.nix
     ./rgb.nix

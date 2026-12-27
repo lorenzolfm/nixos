@@ -27,6 +27,16 @@
       url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # Signed boot files for the desktop (hosts/desktop/secure-boot.nix).
+    lanzaboote = {
+      url = "github:nix-community/lanzaboote/v1.2.0";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        rust-overlay.follows = "rust-overlay";
+        # Only its own checks use it.
+        pre-commit.follows = "";
+      };
+    };
     # Not following our nixpkgs on purpose: on its own pin every package is a
     # hit in cache.numtide.com (see nix.settings in hosts/common), and on ours
     # codex fails to build (openssl-sys cannot find OpenSSL).
@@ -72,6 +82,7 @@
     claude-code,
     rust-overlay,
     sops-nix,
+    lanzaboote,
     llm-agents,
     garimpo,
     wt,
@@ -117,6 +128,7 @@
       modules = [
         ./hosts/desktop/configuration.nix
         sops-nix.nixosModules.sops
+        lanzaboote.nixosModules.lanzaboote
         home-manager.nixosModules.home-manager
       ];
     };
