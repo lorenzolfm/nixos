@@ -30,10 +30,12 @@
     # Signed boot files for the desktop (hosts/desktop/secure-boot.nix).
     lanzaboote = {
       url = "github:nix-community/lanzaboote/v1.2.0";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-      # Only its own checks use it.
-      inputs.pre-commit.follows = "";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        rust-overlay.follows = "rust-overlay";
+        # Only its own checks use it.
+        pre-commit.follows = "";
+      };
     };
     # Not following our nixpkgs on purpose: on its own pin every package is a
     # hit in cache.numtide.com (see nix.settings in hosts/common), and on ours
