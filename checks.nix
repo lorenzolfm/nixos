@@ -652,6 +652,7 @@ in
   // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
     desktop-oom = import ./hosts/desktop/oom-test.nix {inherit pkgs;};
     desktop-lune-boot = import ./hosts/desktop/lune-boot-test.nix {inherit pkgs;};
+    desktop-keyring-prompt = import ./hosts/desktop/keyring-prompt-test.nix {inherit pkgs;};
   }
   // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux")
   (import ./hosts/desktop/garimpo-test.nix {inherit pkgs garimpo;})

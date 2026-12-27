@@ -70,6 +70,10 @@ local menu = "rofi -show"
 -------------------
 
 hl.on("hyprland.start", function()
+    -- Export the session's display variables to systemd and D-Bus so
+    -- D-Bus-activated helpers (such as gcr-prompter when gnome-keyring is
+    -- locked) can open a window under Hyprland.
+    hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP")
     hl.exec_cmd(terminal, { workspace = "1 silent" })
     hl.exec_cmd("waybar")
     hl.exec_cmd("wl-paste --watch cliphist store")
