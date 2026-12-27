@@ -228,7 +228,7 @@ in
     garimpo-worker-patch = pkgs.applyPatches {
       name = "garimpo-worker-patched";
       src = garimpo.packages.aarch64-darwin.garimpo-worker.src;
-      patches = [./hosts/macbook/garimpo-worker.patch];
+      patches = [./hosts/darwin/garimpo-worker.patch];
       patchFlags = ["-p1" "--fuzz=0"];
     };
 
@@ -284,7 +284,7 @@ in
           while true; do sleep 0.05; done
         '';
       };
-      wrapper = import ./hosts/macbook/gated-worker.nix {inherit pkgs worker tailscale ifconfig logger;};
+      wrapper = import ./hosts/darwin/gated-worker.nix {inherit pkgs worker tailscale ifconfig logger;};
     in
       gate "garimpo-gate" [pkgs.coreutils] ''
         args=(run --state-dir "Application Support" --token-file /run/secrets/example)
@@ -356,6 +356,71 @@ in
         test -e stopped
         grep -q 'stopping: tailnet path changed' log
         test "$(grep -c 'tailnet lookup failed' log)" -eq 0
+      '';
+
+    # The same wrapper on the work Mac, where the server is the end of a tunnel.
+    garimpo-gate-tunnel = let
+      wrapper = import ./hosts/darwin/gated-worker.nix {
+        inherit pkgs;
+        tailscale = null;
+        logger = pkgs.writeShellScript "logger" ''
+          printf '%s\n' "$*" >> log
+        '';
+        worker = pkgs.writeShellApplication {
+          name = "test-worker";
+          text = ''
+            trap 'touch stopped; exit 0' TERM
+            [[ "$GARIMPO_TS_LOCAL" == 127.0.0.1 && "$GARIMPO_TS_INTERFACE" == lo0 ]]
+            printf '%s\n' "$@" > arguments
+            touch started
+            while true; do sleep 0.05; done
+          '';
+        };
+      };
+    in
+      gate "garimpo-gate-tunnel" [pkgs.coreutils pkgs.socat] ''
+        launch() {
+          timeout 20 ${lib.getExe wrapper} run --server "http://$1:50151" \
+            --gate-cmd ${pkgs.coreutils}/bin/true --gate-interval-secs 0.05 --hysteresis-secs 600
+        }
+        launch 127.0.0.1
+        test ! -e started
+        grep -q 'not starting: no tailnet path to 127.0.0.1:50151' log
+        socat TCP-LISTEN:50151,bind=127.0.0.1,fork,reuseaddr /dev/null &
+        tunnel=$!
+        for _ in {1..100}; do (exec 3<> /dev/tcp/127.0.0.1/50151) 2> /dev/null && break; sleep 0.05; done
+        launch localhost
+        test ! -e started
+        (while [ ! -e started ]; do sleep 0.05; done; kill "$tunnel") &
+        launch 127.0.0.1
+        test -e stopped
+        printf '%s\n' run --server http://127.0.0.1:50151 | diff - arguments
+        grep -q 'stopping: no tailnet path to 127.0.0.1:50151' log
+      '';
+
+    # The work Mac may only make worker calls: Garimpo's port has no login.
+    garimpo-worker-calls = let
+      conf = import ./hosts/desktop/worker-calls.nix {
+        inherit pkgs;
+        socket = "/tmp/worker-calls";
+        server = "127.0.0.1:1";
+      };
+    in
+      gate "garimpo-worker-calls" [pkgs.nginx pkgs.curl] ''
+        nginx -e stderr -c ${conf} &
+        for _ in {1..100}; do [ -S /tmp/worker-calls ] && break; sleep 0.05; done
+        status() {
+          curl -sS -o /dev/null -w '%{http_code}' --path-as-is --http2-prior-knowledge \
+            --unix-socket /tmp/worker-calls -X POST -H 'content-type: application/grpc' "http://garimpo$1"
+        }
+        # 502: passed on, to a server that isn't there.
+        test "$(status /garimpo.v1.WorkerService/LeaseJob)" = 502
+        for path in / /garimpo.v1.ControlService/TriggerRun /garimpo.admin.v1.AdminService/SignIn \
+          /garimpo.v1.WorkerServices/Pair /GARIMPO.V1.WORKERSERVICE/Pair \
+          /garimpo.v1.WorkerService/../garimpo.v1.ControlService/TriggerRun \
+          /garimpo.v1.WorkerService/%2e%2e/garimpo.v1.ControlService/TriggerRun; do
+          test "$(status "$path")" = 403
+        done
       '';
 
     # Its build runs its tests. CI also builds this one on macOS, where the

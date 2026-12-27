@@ -5,7 +5,7 @@
 #
 # It resolves only on the personal tailnet. The cache reports priority 40, the
 # same as cache.nixos.org, which stays first because extra-substituters are
-# appended. hosts/macbook/garimpo-worker.patch repeats the URL: change both.
+# appended. hosts/darwin/garimpo-worker.patch repeats the URL: change both.
 {
   nix.settings = {
     extra-substituters = ["https://garimpo-cache.tail174781.ts.net/cache/main"];

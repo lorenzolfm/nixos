@@ -5,6 +5,7 @@
 {
   pkgs,
   worker,
+  # null when the server is the loopback end of a tunnel.
   tailscale,
   ifconfig ? "/sbin/ifconfig",
   logger ? "/usr/bin/logger",
@@ -41,34 +42,43 @@ pkgs.writeShellApplication {
       exit 0
     fi
 
-    # Use the local daemon's peer map, never network DNS. Match the tunnel
-    # by its own address so another VPN's utun cannot be selected by order.
     host=''${server#http://}
-    # Returns 2 when Tailscale takes too long to answer, 1 when there's no path.
-    tailnet() {
-      local peers addresses source peer interface result=0
-      peers=$(timeout 20 ${pkgs.lib.getExe tailscale} status --json) || result=$?
-      (( result != 124 )) || return 2
-      (( result == 0 )) || return 1
-      addresses=$(jq -er --arg name "''${host%:*}." '
-          def ipv4:
-            .TailscaleIPs[] | select(startswith("100.")) |
-            select(split(".") | map(tonumber) | length == 4 and .[1] >= 64 and .[1] <= 127);
-          select(.BackendState == "Running") |
-          [.Self | ipv4] as $local |
-          [.Peer[] | select(.DNSName == $name and .Online) | ipv4] as $remote |
-          select(($local | length) == 1 and ($remote | length) == 1) |
-          ($local + $remote) | @tsv
-        ' <<< "$peers") || return 1
-      read -r source peer <<< "$addresses"
-      interface=$(${ifconfig} -a | awk -v ip="$source" '
-        /^[^[:space:]]/ {split($1, parts, ":"); dev = parts[1]}
-        $1 == "inet" && $2 == ip && dev ~ /^utun[0-9]+$/ {print dev}
-      ') || return 1
-      [[ "$interface" =~ ^utun[0-9]+$ ]] || return 1
-      echo "$source $interface $peer"
-    }
-
+    ${pkgs.lib.optionalString (tailscale == null) ''
+      # The tunnel's port is open for as long as the tunnel is.
+      tailnet() {
+        [[ "$host" == 127.0.0.1:* ]] || return 1
+        (exec 3<> "/dev/tcp/127.0.0.1/''${host##*:}") 2> /dev/null || return 1
+        echo "127.0.0.1 lo0 127.0.0.1"
+      }
+    ''}
+    ${pkgs.lib.optionalString (tailscale != null) ''
+      # Use the local daemon's peer map, never network DNS. Match the tunnel
+      # by its own address so another VPN's utun cannot be selected by order.
+      # Returns 2 when Tailscale takes too long to answer, 1 when there's no path.
+      tailnet() {
+        local peers addresses source peer interface result=0
+        peers=$(timeout 20 ${pkgs.lib.getExe tailscale} status --json) || result=$?
+        (( result != 124 )) || return 2
+        (( result == 0 )) || return 1
+        addresses=$(jq -er --arg name "''${host%:*}." '
+            def ipv4:
+              .TailscaleIPs[] | select(startswith("100.")) |
+              select(split(".") | map(tonumber) | length == 4 and .[1] >= 64 and .[1] <= 127);
+            select(.BackendState == "Running") |
+            [.Self | ipv4] as $local |
+            [.Peer[] | select(.DNSName == $name and .Online) | ipv4] as $remote |
+            select(($local | length) == 1 and ($remote | length) == 1) |
+            ($local + $remote) | @tsv
+          ' <<< "$peers") || return 1
+        read -r source peer <<< "$addresses"
+        interface=$(${ifconfig} -a | awk -v ip="$source" '
+          /^[^[:space:]]/ {split($1, parts, ":"); dev = parts[1]}
+          $1 == "inet" && $2 == ip && dev ~ /^utun[0-9]+$/ {print dev}
+        ') || return 1
+        [[ "$interface" =~ ^utun[0-9]+$ ]] || return 1
+        echo "$source $interface $peer"
+      }
+    ''}
     # launchd tries again only in five minutes, so give a busy Mac three lookups.
     for _ in 1 2 3; do
       result=0
