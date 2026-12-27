@@ -24,6 +24,10 @@
   # sops placeholders and is rendered with the real values at activation.
   contaboHost = config.sops.placeholder."contabo-host";
   contaboPort = 22;
+  # contabo-host is the VPS's public address, which stops accepting SSH
+  # (lorenzolfm/homelab#2342). It stays as borg's name for the repository, for
+  # the same reason as above, and ssh dials the tailnet name instead.
+  contaboAddress = "vps.tail174781.ts.net";
   hotRepoPathContabo = "/srv/borg/lorenzo-desktop/hot";
 
   hotSourceDirectories = [
@@ -205,6 +209,7 @@ in {
         sourceDirectories = hotSourceDirectories;
         repoPath = hotRepoPathContabo;
         host = contaboHost;
+        address = contaboAddress;
         port = contaboPort;
         destination = "contabo";
         skipActions = [
