@@ -39,6 +39,12 @@
     signingKey = ${home}/.ssh/id_ed25519.pub
   '';
 
+  # Projects that take one landing turn with the desktop and the personal MacBook,
+  # so only one pull request of each runs its landing CI. Both of those list the
+  # same ones by hand in ~/.config/lune/config.toml: a machine that doesn't lands
+  # without waiting for the others.
+  sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint"];
+
   # machine_max leaves room for the work done on this Mac.
   luneConfig = pkgs.writeText "ships-lune-config.toml" ''
     [flows.default]
@@ -50,6 +56,9 @@
     [running_flows]
     machine_max = 6
     project_max = 1
+
+    [landing]
+    shared_turns = [${lib.concatMapStringsSep ", " (repo: "\"lorenzolfm/${repo}\"") sharedTurns}]
   '';
 
   setUp = pkgs.writeShellScript "set-up-ships" ''
