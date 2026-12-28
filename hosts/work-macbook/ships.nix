@@ -45,7 +45,7 @@
   # without waiting for the others.
   sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint"];
 
-  # machine_max leaves room for the work done on this Mac.
+  # machine_max is one ship for each project in sharedTurns; more would take room from the work done on this Mac.
   luneConfig = pkgs.writeText "ships-lune-config.toml" ''
     [flows.default]
     stages = ["implement", { label = "review", skills = ["thermo-nuclear-review", "tigerstyle", "make-illegal-states-unrepresentable"] }, "land"]
@@ -54,7 +54,7 @@
     rebase_attempts_max = 10
 
     [running_flows]
-    machine_max = 6
+    machine_max = 7
     project_max = 1
 
     [landing]
