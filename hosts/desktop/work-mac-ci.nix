@@ -9,6 +9,8 @@
   ...
 }: let
   socket = "/run/garimpo-worker-calls/socket";
+  # Its name on the home LAN, as its address there can change when it restarts.
+  workMac = "work-macbook.local";
   conf = import ./worker-calls.nix {
     inherit pkgs socket;
     server = "garimpo-grpc.tail174781.ts.net:50051";
@@ -21,6 +23,8 @@
     startLimitIntervalSec = 0;
   };
 in {
+  programs.ssh.knownHosts.${workMac}.publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILRLvDM1v7VQg9FF7b8MjdvoAlxRiiW6f+jg9kzi4xmP";
+
   systemd.services = {
     garimpo-worker-calls =
       forever
@@ -54,7 +58,7 @@ in {
             "-oServerAliveInterval=30"
             "-oServerAliveCountMax=3"
             "-R127.0.0.1:50151:${socket}"
-            "ships@10.0.1.45"
+            "ships@${workMac}"
           ];
           Restart = "always";
           RestartSec = 15;
