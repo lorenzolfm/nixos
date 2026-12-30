@@ -56,7 +56,7 @@
 
     [running_flows]
     machine_max = 16
-    project_max = 2
+    project_max = 4
 
     [landing]
     shared_turns = [${lib.concatMapStringsSep ", " (repo: "\"lorenzolfm/${repo}\"") sharedTurns}]
