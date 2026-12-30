@@ -45,7 +45,7 @@
   # without waiting for the others.
   sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint"];
 
-  # Room for one ship of each project, and a second one in a few of them.
+  # Room for one ship of each project, a second one in a few of them, and stuck ships, which keep their place.
   # Raise it when a project is added: at the limit, a project waits without a ship.
   luneConfig = pkgs.writeText "ships-lune-config.toml" ''
     [flows.default]
@@ -55,7 +55,7 @@
     rebase_attempts_max = 10
 
     [running_flows]
-    machine_max = 12
+    machine_max = 16
     project_max = 2
 
     [landing]
