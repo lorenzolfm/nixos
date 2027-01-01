@@ -66,13 +66,14 @@
     text = ''
       # Through git, which signs in with gh: Nix has no token here.
       flake='git+https://github.com/lorenzolfm/pitaco?ref=main&shallow=1'
-      # --max-jobs 0: take it from the cache or keep the version in use. A build
-      # here would take most of the machine.
       get() {
-        nix build --refresh --max-jobs 0 --no-link --print-out-paths "$flake#$1"
+        nix build --refresh --max-jobs "$1" --no-link --print-out-paths "$flake#$2"
       }
-      program="$(get pitaco)"
-      base="$(get agentBaseImage)"
+      # No build here: it takes most of the machine. Without a cached program
+      # the version in use stays.
+      program="$(get 0 pitaco)"
+      # CI caches what is in the image, not always the image. Packing it is quick.
+      base="$(get 1 agentBaseImage)"
 
       version="$base ${codex}"
       if ! docker image inspect ${image} >/dev/null 2>&1 ||
