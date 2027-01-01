@@ -11,6 +11,7 @@
     ./disk-cleanup.nix
     ./garimpo.nix
     ./oom.nix
+    ./pitaco-runner.nix
     ./rebuild-drift.nix
     ./lune-boot.nix
     ./secure-boot.nix
