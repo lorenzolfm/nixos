@@ -45,7 +45,8 @@
   # without waiting for the others.
   sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint"];
 
-  # machine_max leaves room for the work done on this Mac.
+  # Room for one ship of each project, a second one in a few of them, and stuck ships, which keep their place.
+  # Raise it when a project is added: at the limit, a project waits without a ship.
   luneConfig = pkgs.writeText "ships-lune-config.toml" ''
     [flows.default]
     stages = ["implement", { label = "review", skills = ["thermo-nuclear-review", "tigerstyle", "make-illegal-states-unrepresentable"] }, "land"]
@@ -54,8 +55,8 @@
     rebase_attempts_max = 10
 
     [running_flows]
-    machine_max = 6
-    project_max = 1
+    machine_max = 16
+    project_max = 4
 
     [landing]
     shared_turns = [${lib.concatMapStringsSep ", " (repo: "\"lorenzolfm/${repo}\"") sharedTurns}]
