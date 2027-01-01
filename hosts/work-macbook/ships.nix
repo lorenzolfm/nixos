@@ -43,7 +43,7 @@
   # so only one pull request of each runs its landing CI. Both of those list the
   # same ones by hand in ~/.config/lune/config.toml: a machine that doesn't lands
   # without waiting for the others.
-  sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint"];
+  sharedTurns = ["palheiro" "garimpo" "lune" "despesas" "homelab" "elo" "serialmint" "mutirao" "scaffold" "pitaco"];
 
   # Room for one ship of each project, a second one in a few of them, and stuck ships, which keep their place.
   # Raise it when a project is added: at the limit, a project waits without a ship.
