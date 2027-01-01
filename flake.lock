@@ -291,11 +291,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798808795,
-        "narHash": "sha256-+zzycuFiweKTm8NxpvWUPaVbJCKV16m0nxnpKaZmyv4=",
+        "lastModified": 1798718567,
+        "narHash": "sha256-nYOoX1aNoc6+kIwSUnkiW9MwdwaYJOX5+itCcrxKk0Y=",
         "owner": "lorenzolfm",
         "repo": "garimpo",
-        "rev": "b710c11f0662143d8f22126910725b1f7d8b940e",
+        "rev": "1646c1879ba47fc262c8132b42a91325b2d61076",
         "type": "github"
       },
       "original": {
