@@ -280,7 +280,7 @@ in
               f"pgrep -u {USER_NAME} -f gnome-keyring-daemon",
               timeout=datetime.timedelta(seconds=30),
           )
-          as_user("printf '%s' testpass | /run/wrappers/bin/gnome-keyring-daemon --unlock --daemonize --components=secrets")
+          as_user("printf '%s' testpass | ${pkgs.gnome-keyring}/bin/gnome-keyring-daemon --unlock --daemonize --components=secrets")
           as_user("printf '%s' super-secret | secret-tool store --label=test service issue-100")
           assert as_user("secret-tool lookup service issue-100") == "super-secret"
 
