@@ -83,7 +83,9 @@
       # CI caches what is in the image, not always the image. Packing it is quick.
       base="$(get 1 agentBaseImage)"
 
-      version="$base ${codex} ${antigravity-cli}"
+      # Links, not copies: Codex finds the helper that runs its commands next to
+      # its real path. The word in front changes with this recipe.
+      version="links $base ${codex} ${antigravity-cli}"
       if ! docker image inspect ${image} >/dev/null 2>&1 ||
         [ "$(cat ${programDir}/image-version 2>/dev/null)" != "$version" ]; then
         docker load --quiet --input "$base"
@@ -92,7 +94,7 @@
         mkdir "$context/bin"
         ln --symbolic ${lib.getExe codex} "$context/bin/codex"
         ln --symbolic ${lib.getExe antigravity-cli} "$context/bin/agy"
-        printf '%s\n' 'FROM pitaco-agent-base:local' 'COPY nix/store /nix/store' 'COPY bin/codex bin/agy /bin/' \
+        printf '%s\n' 'FROM pitaco-agent-base:local' 'COPY nix/store /nix/store' 'COPY bin /bin/' \
           > "$context/Dockerfile"
         mapfile -t closure < <(nix path-info --recursive ${codex} ${antigravity-cli})
         tar --create --directory "$context" Dockerfile bin \
