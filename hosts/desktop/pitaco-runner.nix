@@ -1,16 +1,18 @@
 # Pitaco's runner: it takes the loops and tasks of pitaco on the homelab and
-# runs each in a Docker container here, with Codex on Lorenzo's ChatGPT plan.
+# runs each in a Docker container here, with Codex on Lorenzo's ChatGPT plan and
+# agy on his Google one.
 # The desktop has the memory for it, and pitaco cannot start jobs in Kubernetes
 # yet (lorenzolfm/pitaco#358).
 #
 # It stays off until `sudo pitaco-runner-setup` has stored a runner token, which
-# an owner makes in pitaco, and signed in to Codex. That login is the runner's
-# own: two copies of one login sign each other out when they refresh it.
+# an owner makes in pitaco, and signed in to both. Those logins are the runner's
+# own: two copies of one login sign each other out when they refresh it. A lost
+# one only takes its agent off the offer.
 #
 # This repository is public and pitaco is not, so its package is no flake input:
 # CI could not fetch it. `pitaco-runner-update` gets the program and the job
 # image of pitaco's main branch from Garimpo's cache, at boot and every night,
-# and adds the Codex of this configuration to the image.
+# and adds the Codex and agy of this configuration to the image.
 {
   config,
   lib,
@@ -19,25 +21,25 @@
   ...
 }: let
   user = "pitaco-runner";
-  # Holds the token, the Codex login and the job folders.
+  # Holds the token, both logins and the job folders.
   stateDir = "/var/lib/${user}";
   # Links to the program in use, written by the update as lorenzo, whose GitHub
   # login reads the repository.
   programDir = "/var/lib/${user}-program";
-  image = "pitaco-agent-codex:current";
+  image = "pitaco-agent:current";
 
-  codex = llm-agents.packages.${pkgs.stdenv.hostPlatform.system}.codex;
+  inherit (llm-agents.packages.${pkgs.stdenv.hostPlatform.system}) antigravity-cli codex;
   docker = config.virtualisation.docker.package;
 
   setup = pkgs.writeShellApplication {
     name = "pitaco-runner-setup";
-    runtimeInputs = [pkgs.coreutils pkgs.systemd pkgs.util-linux codex];
+    runtimeInputs = [pkgs.coreutils pkgs.systemd pkgs.util-linux antigravity-cli codex];
     text = ''
       if [ "$(id -u)" -ne 0 ]; then
         echo "run it with sudo" >&2
         exit 1
       fi
-      install --directory --owner=${user} --group=${user} --mode=0700 ${stateDir} ${stateDir}/.codex
+      install --directory --owner=${user} --group=${user} --mode=0700 ${stateDir} ${stateDir}/.codex ${stateDir}/.gemini
 
       if [ ! -s ${stateDir}/token ] || [ "''${1:-}" = --new-token ]; then
         read -r -s -p "Runner token from pitaco (it stays hidden): " token
@@ -55,6 +57,12 @@
       if ! "''${as_runner[@]}" codex login status; then
         "''${as_runner[@]}" codex login
       fi
+      # Its browser may be on another computer, so it takes a code back.
+      if ! "''${as_runner[@]}" agy login --status; then
+        "''${as_runner[@]}" agy login --no-browser
+      fi
+      echo "Getting the newest runner and job image. This can take a few minutes."
+      systemctl start pitaco-runner-update.service
       systemctl restart pitaco-runner.service
       echo "The runner is on. Follow it with: journalctl -fu pitaco-runner"
     '';
@@ -75,7 +83,7 @@
       # CI caches what is in the image, not always the image. Packing it is quick.
       base="$(get 1 agentBaseImage)"
 
-      version="$base ${codex}"
+      version="$base ${codex} ${antigravity-cli}"
       if ! docker image inspect ${image} >/dev/null 2>&1 ||
         [ "$(cat ${programDir}/image-version 2>/dev/null)" != "$version" ]; then
         docker load --quiet --input "$base"
@@ -83,9 +91,10 @@
         trap 'rm --recursive --force "$context"' EXIT
         mkdir "$context/bin"
         ln --symbolic ${lib.getExe codex} "$context/bin/codex"
-        printf '%s\n' 'FROM pitaco-agent-base:local' 'COPY nix/store /nix/store' 'COPY bin/codex /bin/codex' \
+        ln --symbolic ${lib.getExe antigravity-cli} "$context/bin/agy"
+        printf '%s\n' 'FROM pitaco-agent-base:local' 'COPY nix/store /nix/store' 'COPY bin/codex bin/agy /bin/' \
           > "$context/Dockerfile"
-        mapfile -t closure < <(nix path-info --recursive ${codex})
+        mapfile -t closure < <(nix path-info --recursive ${codex} ${antigravity-cli})
         tar --create --directory "$context" Dockerfile bin \
           --directory / "''${closure[@]#/}" |
           docker build --quiet --tag ${image} -
@@ -165,9 +174,12 @@ in {
           RUNNER_BASE_IMAGE = image;
           RUNNER_LABELS = "desktop";
           RUNNER_SLOTS = "2";
-          RUNNER_AGENTS = "codex";
+          RUNNER_AGENTS = "codex,agy";
           # Writable, so a refreshed login is kept.
-          RUNNER_AUTH_MOUNTS = "${stateDir}/.codex:/home/agent/.codex:rw";
+          RUNNER_AUTH_MOUNTS = lib.concatMapStringsSep "," (dir: "${stateDir}/${dir}:/home/agent/${dir}:rw") [
+            ".codex"
+            ".gemini"
+          ];
         };
         # No PrivateTmp: Docker mounts the runner's sockets from /tmp.
         serviceConfig = {
@@ -203,6 +215,9 @@ in {
         };
       };
     };
+
+    # Docker cannot start a job when a folder it mounts is missing.
+    tmpfiles.rules = ["d ${stateDir}/.gemini 0700 ${user} ${user} -"];
 
     timers.pitaco-runner-update = {
       description = "Get the newest Pitaco runner and job image every night";
